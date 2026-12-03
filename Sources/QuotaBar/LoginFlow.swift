@@ -149,6 +149,8 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         do {
             shell = try await LoginShell.resolve()
         } catch {
+            // Annulé pendant la résolution : la phase appartient peut-être à une autre tentative.
+            if Task.isCancelled { return }
             fail("claude introuvable dans le PATH du shell de login : \(error.localizedDescription)")
             return
         }
