@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: "[linux] swift build + test (QuotaCore)"
+    runs-on: ubuntu-latest
+    container: swift:6.0
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: swift build && swift test
+        run: swift build && swift test
+
+  macos:
+    name: "[macos] swift build + test + make app"
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: swift build
+        run: swift build
+      - name: swift test
+        run: swift test
+      # La signature de `make app` est ad hoc (`codesign --sign -`), sans Developer ID.
+      - name: make app
+        run: make app

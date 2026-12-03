@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+*.app
+.DS_Store
+*.png
+*.jpg
+captures/
+status.json
+accounts.json
