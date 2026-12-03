@@ -948,3 +948,60 @@ private func stack(_ heights: [Double]) -> (rows: [ClosedRange<Double>], content
     state.recordFailure(.rateLimited(retryAfter: 600), at: now)
     #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 600)
 }
+
+// MARK: - Suites de relecture (lecture autorisée, fin du login)
+
+@Test func authorizedReadRequestedDuringAPollIsQueuedNotDropped() {
+    let a = UUID()
+    let b = UUID()
+    var gate = PollGate()
+    let g1 = gate.enter(a, allowUI: false)
+    #expect(g1)
+    // Lecture automatique concurrente : écartée, rien en attente.
+    let g2 = gate.enter(a, allowUI: false)
+    #expect(!g2)
+    #expect(gate.queuedAuthorized.isEmpty)
+    // « Autoriser l'accès » pendant la lecture : retenu.
+    let g3 = gate.enter(a, allowUI: true)
+    #expect(!g3)
+    #expect(gate.queuedAuthorized == [a])
+    // Un autre compte n'est pas bloqué.
+    let g4 = gate.enter(b, allowUI: false)
+    #expect(g4)
+    // Fin de la lecture : la lecture autorisée part aussitôt, la place reste prise.
+    let g5 = gate.leave(a)
+    #expect(g5)
+    #expect(gate.running.contains(a))
+    let g6 = gate.enter(a, allowUI: false)
+    #expect(!g6)
+    // Fin de la lecture autorisée : place libérée.
+    let g7 = gate.leave(a)
+    #expect(!g7)
+    #expect(!gate.running.contains(a))
+    let g8 = gate.enter(a, allowUI: false)
+    #expect(g8)
+    // Compte retiré : plus rien en attente.
+    let g9 = gate.enter(a, allowUI: true)
+    #expect(!g9)
+    gate.forget(a)
+    #expect(gate.queuedAuthorized.isEmpty)
+    #expect(!gate.running.contains(a))
+}
+
+@Test func newAccountIsRegisteredEvenWhenLoginOnlyRenewed() {
+    for outcome in [LoginOutcome.loggedIn, .updated, .renewedOnly] {
+        #expect(LoginCompletion.registersAccount(outcome: outcome, isNew: true))
+        #expect(!LoginCompletion.registersAccount(outcome: outcome, isNew: false))
+    }
+    #expect(!LoginCompletion.registersAccount(outcome: .pending, isNew: true))
+
+    // Compte retiré puis réajouté sous le même nom : le dossier réutilisé garde un jeton
+    // valide, la première écriture est un simple renouvellement, et le compte est enregistré.
+    let start = Date(timeIntervalSince1970: 3_000_000)
+    let reused = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(1800))
+    let renewed = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
+    var watch = LoginWatch(baseline: .known(reused), startedAt: start, lastSeen: start.addingTimeInterval(-60))
+    let outcome = watch.record(modifiedAt: start.addingTimeInterval(5), read: .facts(renewed))
+    #expect(outcome == .renewedOnly)
+    #expect(LoginCompletion.registersAccount(outcome: outcome, isNew: true))
+}

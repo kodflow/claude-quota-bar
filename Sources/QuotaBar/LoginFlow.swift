@@ -142,6 +142,8 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         let baseline = await model.keychain.entryModificationDate(for: account)
         let startFacts = await self.baseline(for: account)
         let loginStarted = Date()
+        // Annulé pendant les lectures : ne rien lancer, une autre tentative a pu démarrer.
+        if Task.isCancelled { return }
 
         let shell: LoginShell
         do {
@@ -150,6 +152,7 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
             fail("claude introuvable dans le PATH du shell de login : \(error.localizedDescription)")
             return
         }
+        if Task.isCancelled { return }
 
         var arguments = ["-u", "CLAUDE_CODE_OAUTH_TOKEN"]
         if account.storage == .configDir { arguments += ["-u", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] }
@@ -207,9 +210,18 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     private func judgeChange(account: AccountConfig, isNew: Bool, watch: inout LoginWatch) async -> Bool {
         guard let model else { return false }
         let modified = await model.keychain.entryModificationDate(for: account)
+        // Annulé pendant une lecture : `run` sort sans rien finaliser, le processus et la phase
+        // appartiennent peut-être déjà à une nouvelle tentative.
+        if Task.isCancelled { return true }
         guard watch.isNew(modified) else { return false }
         let read = Self.read(await model.keychain.read(account: account, allowUI: false))
-        switch watch.record(modifiedAt: modified, read: read) {
+        if Task.isCancelled { return true }
+        let outcome = watch.record(modifiedAt: modified, read: read)
+        if LoginCompletion.registersAccount(outcome: outcome, isNew: isNew) {
+            createdDir = nil
+            model.registerManaged(name: account.name, slug: account.slug)
+        }
+        switch outcome {
         case .pending:
             return false
         case .loggedIn:
@@ -222,7 +234,7 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
             succeed(account: account, isNew: isNew)
             return true
         case .renewedOnly:
-            renewed(account: account)
+            renewed(account: account, isNew: isNew)
             return true
         }
     }
@@ -255,19 +267,17 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
 
     /// Le jeton était encore valide et `claude` l'a seulement renouvelé : on le dit, sans
     /// prétendre à une reconnexion, et le navigateur ouvert pour rien est abandonné.
-    private func renewed(account: AccountConfig) {
+    private func renewed(account: AccountConfig, isNew: Bool) {
         terminateProcess()
-        model?.pollNow(account.id)
+        // Un nouveau compte est déjà enregistré (et lu) par `judgeChange`.
+        if !isNew { model?.pollNow(account.id) }
         phase = .renewed
     }
 
     private func succeed(account: AccountConfig, isNew: Bool) {
         createdDir = nil
-        if isNew {
-            model?.registerManaged(name: account.name, slug: account.slug)
-        } else {
-            model?.pollNow(account.id)
-        }
+        // Un nouveau compte est déjà enregistré (et lu) par `judgeChange`.
+        if !isNew { model?.pollNow(account.id) }
         phase = .succeeded
         // `claude` finit seul après le login ; sinon il est arrêté au bout de 5 s.
         let process = self.process
