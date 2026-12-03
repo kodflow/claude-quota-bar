@@ -25,8 +25,9 @@ final class AccountsModel: ObservableObject {
     let plan = PollPlan()
     let refreshPolicy = RefreshPolicy()
     private let refresher = DelegatedRefresher(policy: RefreshPolicy(), probeDir: DelegatedRefresher.defaultProbeDir)
-    /// Comptes dont une lecture est en cours : verrou par compte, renouvellement compris.
-    private var polling: Set<UUID> = []
+    /// Lectures en cours : verrou par compte, renouvellement compris, et lectures autorisées
+    /// mises en attente plutôt que perdues.
+    private var gate = PollGate()
     let home: String
     let usageRoot: String
     let isDemo: Bool
@@ -329,9 +330,16 @@ final class AccountsModel: ObservableObject {
     /// renouvelé par `claude` lui-même (`DelegatedRefresher`), puis l'usage est relu. Une seule
     /// lecture à la fois par compte : c'est aussi le verrou du renouvellement.
     private func poll(_ id: UUID, allowUI: Bool) async {
-        guard accounts.contains(where: { $0.id == id }), !polling.contains(id) else { return }
-        polling.insert(id)
-        defer { polling.remove(id) }
+        guard accounts.contains(where: { $0.id == id }), gate.enter(id, allowUI: allowUI) else { return }
+        var authorized = allowUI
+        repeat {
+            await pollOnce(id, allowUI: authorized)
+            // Une lecture autorisée demandée pendant celle-ci est rejouée tout de suite.
+            authorized = gate.leave(id)
+        } while authorized
+    }
+
+    private func pollOnce(_ id: UUID, allowUI: Bool) async {
         guard let account = accounts.first(where: { $0.id == id }) else { return }
         var state = states[id] ?? AccountPollState()
 
@@ -511,6 +519,7 @@ final class AccountsModel: ObservableObject {
     }
 
     func remove(_ id: UUID) {
+        gate.forget(id)
         loops[id]?.cancel()
         loops[id] = nil
         accounts.removeAll { $0.id == id }
