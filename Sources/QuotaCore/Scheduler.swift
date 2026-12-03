@@ -56,8 +56,12 @@ public enum AccountError: Error, Equatable, Sendable {
     /// Aucune entrée trousseau ni `.credentials.json` pour ce dossier.
     case credentialsNotFound
     case credentialsInvalid(String)
-    /// `expiresAt` dépassé : Claude Code n'a pas renouvelé ce compte récemment.
+    /// `expiresAt` dépassé, refresh token présent : le renouvellement délégué est en backoff et
+    /// sera retenté seul. Pas de « Reconnecter » ici.
     case tokenExpired
+    /// Le renouvellement délégué a échoué de façon définitive (`expiresAt` n'avance plus après
+    /// les essais, ou 401 juste après un renouvellement réussi) : seule une reconnexion aide.
+    case refreshFailed
     /// `refreshToken` vide : login mort, `/login` nécessaire.
     case loginRequired
     case unauthorized
@@ -85,9 +89,10 @@ public enum AccountError: Error, Equatable, Sendable {
         case .keychainDenied: return "Accès au trousseau refusé"
         case .credentialsNotFound: return "Aucun identifiant pour ce dossier"
         case .credentialsInvalid(let detail): return "Identifiants : \(detail)"
-        case .tokenExpired: return "Jeton expiré : lancer claude sur ce compte"
+        case .tokenExpired: return "Jeton expiré : nouvel essai de renouvellement sous peu"
+        case .refreshFailed: return "Renouvellement impossible : reconnecter ce compte"
         case .loginRequired: return "Login mort : reconnecter ce compte"
-        case .unauthorized: return "Jeton refusé (401)"
+        case .unauthorized: return "Jeton refusé (401) : renouvellement en attente"
         case .forbidden: return "Jeton sans scope user:profile (403)"
         case .rateLimited: return "Limité par l'API (429), nouvel essai plus tard"
         case .http(let status): return "Erreur HTTP \(status)"
@@ -107,6 +112,10 @@ public struct AccountPollState: Sendable, Equatable {
     public var nextAttemptAt: Date?
     public var subscriptionType: String?
     public var rateLimitTier: String?
+    /// Faits non secrets de la dernière entrée lue, pour planifier le renouvellement.
+    public var tokenExpiresAt: Date?
+    public var tokenHasRefresh: Bool = false
+    public var refresh = RefreshState()
 
     public init() {
         consecutiveRateLimits = 0

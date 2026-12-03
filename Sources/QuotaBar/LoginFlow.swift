@@ -5,8 +5,9 @@ import QuotaCore
 import SwiftUI
 
 /// Ajout d'un compte et reconnexion : `claude auth login --claudeai` lancé avec la variable du
-/// compte, puis attente de l'entrée trousseau. Le navigateur par défaut s'ouvre ; l'app ne voit
-/// jamais le jeton, elle constate seulement que l'entrée apparaît ou change.
+/// compte, puis attente de l'entrée trousseau. Le navigateur par défaut s'ouvre ; l'app ne garde
+/// jamais le jeton. Un changement d'entrée ne vaut login que d'après `LoginOutcome` : `claude`
+/// renouvelle un jeton encore valide à son démarrage, ce qui n'est pas une reconnexion.
 @MainActor
 final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     enum Phase: Equatable {
@@ -14,6 +15,8 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         case starting
         case waiting(since: Date)
         case succeeded
+        /// `claude` a seulement renouvelé un jeton encore valide : pas besoin de reconnexion.
+        case renewed
         case failed(String)
     }
 
@@ -135,6 +138,8 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     private func run(account: AccountConfig, isNew: Bool) async {
         guard let model else { return }
         let baseline = await model.keychain.entryModificationDate(for: account)
+        let before = Self.facts(await model.keychain.read(account: account, allowUI: false))
+        let loginStarted = Date()
 
         let shell: LoginShell
         do {
@@ -175,21 +180,16 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         let started = Date()
         phase = .waiting(since: started)
 
+        var lastSeen = baseline
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: UInt64(Self.pollInterval * 1_000_000_000))
             if Task.isCancelled { return }
-            if let date = await model.keychain.entryModificationDate(for: account), baseline == nil || date > baseline! {
-                succeed(account: account, isNew: isNew)
-                return
-            }
+            if await judgeChange(account: account, isNew: isNew, before: before, since: &lastSeen, startedAt: loginStarted) { return }
             if !process.isRunning {
                 // Dernière chance : l'entrée a pu être écrite juste avant la sortie.
-                if let date = await model.keychain.entryModificationDate(for: account), baseline == nil || date > baseline! {
-                    succeed(account: account, isNew: isNew)
-                    return
-                }
+                if await judgeChange(account: account, isNew: isNew, before: before, since: &lastSeen, startedAt: loginStarted) { return }
                 let detail = buffer.tail(lines: 3)
-                fail("claude auth login s'est arrêté (code \(process.terminationStatus)) sans écrire d'entrée trousseau."
+                fail("claude auth login s'est arrêté (code \(process.terminationStatus)) sans écrire de login utilisable."
                      + (detail.isEmpty ? "" : "\n\(detail)"))
                 return
             }
@@ -199,6 +199,38 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
                 return
             }
         }
+    }
+
+    /// Juge un changement de l'entrée trousseau ; vrai si le flux est terminé.
+    private func judgeChange(account: AccountConfig, isNew: Bool, before: CredentialFacts?,
+                             since lastSeen: inout Date?, startedAt: Date) async -> Bool {
+        guard let model, let date = await model.keychain.entryModificationDate(for: account),
+              lastSeen == nil || date > lastSeen! else { return false }
+        lastSeen = date
+        let after = Self.facts(await model.keychain.read(account: account, allowUI: false))
+        switch LoginOutcome.classify(before: before, after: after, startedAt: startedAt) {
+        case .pending:
+            return false
+        case .loggedIn:
+            succeed(account: account, isNew: isNew)
+            return true
+        case .renewedOnly:
+            renewed(account: account)
+            return true
+        }
+    }
+
+    private static func facts(_ result: Result<OAuthCredentials, AccountError>) -> CredentialFacts? {
+        if case .success(let credentials) = result { return CredentialFacts(credentials) }
+        return nil
+    }
+
+    /// Le jeton était encore valide et `claude` l'a seulement renouvelé : on le dit, sans
+    /// prétendre à une reconnexion, et le navigateur ouvert pour rien est abandonné.
+    private func renewed(account: AccountConfig) {
+        terminateProcess()
+        model?.pollNow(account.id)
+        phase = .renewed
     }
 
     private func succeed(account: AccountConfig, isNew: Bool) {
@@ -341,6 +373,14 @@ struct LoginView: View {
             case .succeeded:
                 Label("Connecté. Lecture des quotas…", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(Palette.green)
+            case .renewed:
+                Label("Jeton renouvelé, pas besoin de reconnexion.", systemImage: "arrow.clockwise.circle.fill")
+                    .foregroundStyle(Palette.green)
+                HStack {
+                    Spacer()
+                    Button("Fermer") { controller.close() }
+                        .keyboardShortcut(.defaultAction)
+                }
             case .failed(let message):
                 Text(message)
                     .font(.system(size: 12)).foregroundStyle(Palette.red)

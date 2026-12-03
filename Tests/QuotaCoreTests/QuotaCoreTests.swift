@@ -696,3 +696,183 @@ private func stack(_ heights: [Double]) -> (rows: [ClosedRange<Double>], content
     #expect(focused.offset == mixed[9].lowerBound)
     #expect(focused.offset + focused.viewport >= mixed[9].upperBound)
 }
+
+// MARK: - Renouvellement délégué (T5)
+
+@Test func refreshTriggerFollowsExpiryRefreshTokenAnd401() {
+    let policy = RefreshPolicy()
+    let now = Date(timeIntervalSince1970: 3_000_000)
+    // Loin de l'échéance : rien.
+    #expect(policy.trigger(expiresAt: now.addingTimeInterval(3600), hasRefreshToken: true, now: now) == nil)
+    // Exactement 5 min : pas encore ; juste en dessous : oui.
+    #expect(policy.trigger(expiresAt: now.addingTimeInterval(300), hasRefreshToken: true, now: now) == nil)
+    #expect(policy.trigger(expiresAt: now.addingTimeInterval(299), hasRefreshToken: true, now: now) == .expiringSoon)
+    #expect(policy.trigger(expiresAt: now, hasRefreshToken: true, now: now) == .expired)
+    #expect(policy.trigger(expiresAt: now.addingTimeInterval(-60), hasRefreshToken: true, now: now) == .expired)
+    // 401 avec un jeton apparemment valide.
+    #expect(policy.trigger(expiresAt: now.addingTimeInterval(3600), hasRefreshToken: true, got401: true, now: now) == .unauthorized)
+    #expect(policy.trigger(expiresAt: nil, hasRefreshToken: true, got401: true, now: now) == .unauthorized)
+    // Sans échéance connue ni 401 : rien.
+    #expect(policy.trigger(expiresAt: nil, hasRefreshToken: true, now: now) == nil)
+    // Refresh token vide : jamais de renouvellement, le login est mort.
+    #expect(policy.trigger(expiresAt: now.addingTimeInterval(-60), hasRefreshToken: false, now: now) == nil)
+    #expect(policy.trigger(expiresAt: now, hasRefreshToken: false, got401: true, now: now) == nil)
+}
+
+@Test func refreshSuccessIsAnAdvancingExpiry() {
+    let t = Date(timeIntervalSince1970: 3_000_000)
+    #expect(RefreshPolicy.didAdvance(before: t, after: t.addingTimeInterval(1)))
+    #expect(!RefreshPolicy.didAdvance(before: t, after: t))
+    #expect(!RefreshPolicy.didAdvance(before: t, after: t.addingTimeInterval(-1)))
+    #expect(!RefreshPolicy.didAdvance(before: t, after: nil))
+    #expect(RefreshPolicy.didAdvance(before: nil, after: t))
+}
+
+@Test func refreshBackoffIsOneFiveFifteenMinutes() {
+    let policy = RefreshPolicy()
+    #expect(policy.backoff(consecutiveFailures: 0) == 60)
+    #expect(policy.backoff(consecutiveFailures: 1) == 60)
+    #expect(policy.backoff(consecutiveFailures: 2) == 300)
+    #expect(policy.backoff(consecutiveFailures: 3) == 900)
+    #expect(policy.backoff(consecutiveFailures: 10) == 900)
+}
+
+@Test func refreshStateLocksBacksOffAndTurnsDefinitive() {
+    let policy = RefreshPolicy()
+    let t0 = Date(timeIntervalSince1970: 3_000_000)
+    var state = RefreshState()
+    #expect(state.canAttempt(at: t0))
+
+    // Verrou : un seul renouvellement à la fois.
+    let begun1 = state.begin(at: t0)
+    #expect(begun1)
+    #expect(state.inProgress)
+    let again = state.begin(at: t0)
+    #expect(!again)
+
+    state.recordFailure(at: t0, policy: policy)
+    #expect(!state.inProgress)
+    #expect(!state.canAttempt(at: t0.addingTimeInterval(59)))
+    #expect(state.canAttempt(at: t0.addingTimeInterval(60)))
+    #expect(!state.isDefinitive(policy: policy))
+
+    let begun2 = state.begin(at: t0.addingTimeInterval(60))
+    #expect(begun2)
+    state.recordFailure(at: t0.addingTimeInterval(60), policy: policy)
+    #expect(state.nextAllowedAt == t0.addingTimeInterval(360))
+    #expect(!state.isDefinitive(policy: policy))
+
+    let begun3 = state.begin(at: t0.addingTimeInterval(360))
+    #expect(begun3)
+    state.recordFailure(at: t0.addingTimeInterval(360), policy: policy)
+    #expect(state.nextAllowedAt == t0.addingTimeInterval(1260))
+    #expect(state.isDefinitive(policy: policy))
+
+    // Un succès efface tout.
+    let begun4 = state.begin(at: t0.addingTimeInterval(1260))
+    #expect(begun4)
+    state.recordSuccess(at: t0.addingTimeInterval(1261))
+    #expect(state.consecutiveFailures == 0)
+    #expect(state.nextAllowedAt == nil)
+    #expect(!state.isDefinitive(policy: policy))
+
+    // 401 juste après un renouvellement réussi : définitif d'emblée.
+    state.recordRejectedAfterSuccess(at: t0.addingTimeInterval(1262), policy: policy)
+    #expect(state.isDefinitive(policy: policy))
+}
+
+@Test func reconnectOnlyForADeadLogin() {
+    #expect(ReconnectRule.shouldOffer(.loginRequired))
+    #expect(ReconnectRule.shouldOffer(.credentialsNotFound))
+    #expect(ReconnectRule.shouldOffer(.refreshFailed))
+    // Jeton expiré ou refusé : il se renouvelle seul.
+    #expect(!ReconnectRule.shouldOffer(.tokenExpired))
+    #expect(!ReconnectRule.shouldOffer(.unauthorized))
+    #expect(!ReconnectRule.shouldOffer(.rateLimited(retryAfter: nil)))
+    #expect(!ReconnectRule.shouldOffer(.keychainInteractionRequired))
+    #expect(!ReconnectRule.shouldOffer(.network("offline")))
+    #expect(!ReconnectRule.shouldOffer(nil))
+    // Le message d'expiration n'envoie plus l'utilisateur lancer claude.
+    #expect(!AccountError.tokenExpired.message.contains("lancer claude"))
+}
+
+@Test func loginOutcomeTellsRenewalFromLogin() {
+    let start = Date(timeIntervalSince1970: 3_000_000)
+    let valid = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(1800))
+    let expired = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(-60))
+    let dead = CredentialFacts(hasRefreshToken: false, expiresAt: start.addingTimeInterval(-60))
+    let fresh = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
+
+    // Nouveau compte ou login mort : une entrée avec refresh token est un login.
+    #expect(LoginOutcome.classify(before: nil, after: fresh, startedAt: start) == .loggedIn)
+    #expect(LoginOutcome.classify(before: dead, after: fresh, startedAt: start) == .loggedIn)
+    // Toujours sans refresh token : on attend.
+    #expect(LoginOutcome.classify(before: dead, after: dead, startedAt: start) == .pending)
+    #expect(LoginOutcome.classify(before: nil, after: nil, startedAt: start) == .pending)
+    // Jeton encore valide au lancement, renouvelé par claude : pas une reconnexion.
+    #expect(LoginOutcome.classify(before: valid, after: fresh, startedAt: start) == .renewedOnly)
+    // Entrée réécrite sans avancer l'échéance : rien de nouveau.
+    #expect(LoginOutcome.classify(before: valid, after: valid, startedAt: start) == .pending)
+    // Jeton expiré après un renouvellement délégué en échec : l'ancien refresh token est mort.
+    #expect(LoginOutcome.classify(before: expired, after: fresh, startedAt: start) == .loggedIn)
+}
+
+@Test func delegatedRefreshEnvironmentStripsTokensAndTargetsTheAccount() {
+    let base = [
+        "PATH": "/usr/bin",
+        "HOME": "/Users/alice",
+        "ANTHROPIC_API_KEY": "x",
+        "ANTHROPIC_BASE_URL": "x",
+        "CLAUDE_CODE_OAUTH_TOKEN": "x",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/Users/alice/.claude-usage/autre",
+    ]
+    let managed = AccountConfig(name: "Pro", slug: "pro", dir: "/Users/alice/.claude-usage/pro", storage: .secureStorageDir)
+    let env = DelegatedRefreshCommand.environment(base: base, account: managed, path: "/opt/homebrew/bin:/usr/bin")
+    #expect(env["ANTHROPIC_API_KEY"] == nil)
+    #expect(env["ANTHROPIC_BASE_URL"] == nil)
+    #expect(env["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
+    #expect(env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == "/Users/alice/.claude-usage/pro")
+    #expect(env["DISABLE_AUTOUPDATER"] == "1")
+    #expect(env["PATH"] == "/opt/homebrew/bin:/usr/bin")
+    #expect(env["HOME"] == "/Users/alice")
+
+    let imported = AccountConfig(name: "Perso", slug: "perso", dir: "/Users/alice/.claude-perso", storage: .configDir)
+    let env2 = DelegatedRefreshCommand.environment(base: base, account: imported, path: nil)
+    #expect(env2["CLAUDE_CONFIG_DIR"] == "/Users/alice/.claude-perso")
+    #expect(env2["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == nil)
+    #expect(env2["PATH"] == "/usr/bin")
+
+    #expect(DelegatedRefreshCommand.arguments == [
+        "-p", "/usage", "--no-session-persistence", "--strict-mcp-config",
+        "--settings", #"{"disableAllHooks":true,"remoteControlAtStartup":false}"#,
+    ])
+}
+
+@Test func pollDelayWakesBeforeExpiryAndRespectsRefreshBackoff() {
+    let plan = PollPlan(interval: 300)
+    let policy = RefreshPolicy()
+    let now = Date(timeIntervalSince1970: 3_000_000)
+    var state = AccountPollState()
+    state.recordSuccess(UsageSnapshot(), at: now)
+    state.tokenHasRefresh = true
+
+    // Échéance lointaine : intervalle normal.
+    state.tokenExpiresAt = now.addingTimeInterval(3600)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 300)
+    // Échéance dans 6 min : relecture à expiresAt - 4 min, soit dans 2 min.
+    state.tokenExpiresAt = now.addingTimeInterval(360)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 120)
+    // Déjà dans la fenêtre : plancher de 5 s, pas de boucle serrée.
+    state.tokenExpiresAt = now.addingTimeInterval(60)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 5)
+    // Backoff de renouvellement en cours : on attend sa fin.
+    state.refresh.nextAllowedAt = now.addingTimeInterval(90)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 90)
+    // Sans refresh token : intervalle normal, aucun renouvellement à planifier.
+    state.tokenHasRefresh = false
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 300)
+    // Un backoff 429 garde la main.
+    state.tokenHasRefresh = true
+    state.recordFailure(.rateLimited(retryAfter: nil), at: now)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 60)
+}

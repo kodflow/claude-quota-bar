@@ -629,7 +629,7 @@ struct AccountRow: View {
                 .lineLimit(1).truncationMode(.tail)
                 .layoutPriority(1)
             if let plan = PlanText.make(state) { PlanBadge(text: plan) }
-            if state?.lastError != nil {
+            if state?.lastError != nil, state?.refresh.inProgress != true {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Palette.orange)
             }
             Spacer(minLength: 8)
@@ -729,13 +729,26 @@ struct AccountDetails: View {
                 ForEach(Array(BarList.bars(snapshot).enumerated()), id: \.offset) { _, row in
                     WindowBarView(bar: row, now: now, deltaVersusActive: row.window.flatMap(delta(for:)))
                 }
-            } else if state?.lastError == nil {
+            } else if state?.lastError == nil, state?.refresh.inProgress != true {
                 Text("Lecture en cours…").font(.system(size: 11)).foregroundStyle(Palette.muted)
             }
-            if let error = state?.lastError {
+            // Pendant un renouvellement, état discret à la place de l'erreur : le dernier bon
+            // instantané reste affiché au-dessus.
+            if state?.refresh.inProgress == true {
+                refreshingRow
+            } else if let error = state?.lastError {
                 if compact { compactErrorRow(error) } else { errorRow(error) }
             }
         }
+    }
+
+    private var refreshingRow: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            Text("Renouvellement du jeton…").font(.system(size: 11)).foregroundStyle(Palette.muted)
+        }
+        .frame(height: 16)
+        .help("claude renouvelle le jeton de ce compte en arrière-plan, sans navigateur")
     }
 
     /// Erreur sur une seule ligne tronquée, le détail en infobulle.
@@ -754,10 +767,12 @@ struct AccountDetails: View {
         .help(detail)
     }
 
+    /// « Reconnecter » seulement pour un login vraiment mort (`ReconnectRule`) : un jeton
+    /// expiré ou refusé se renouvelle seul.
     @ViewBuilder
     private func action(for error: AccountError) -> some View {
         switch error {
-        case .loginRequired, .tokenExpired, .unauthorized, .credentialsNotFound:
+        case _ where ReconnectRule.shouldOffer(error):
             Button("Reconnecter") { model.presentReconnect(account.id) }
                 .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
         case .keychainInteractionRequired, .keychainDenied:
@@ -779,17 +794,7 @@ struct AccountDetails: View {
                 }
             }
             Spacer()
-            switch error {
-            case .loginRequired, .tokenExpired, .unauthorized, .credentialsNotFound:
-                Button("Reconnecter") { model.presentReconnect(account.id) }
-                    .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
-            case .keychainInteractionRequired, .keychainDenied:
-                Button("Autoriser l'accès") { model.authorizeKeychain(for: account.id) }
-                    .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
-                    .help("Repli : /usr/bin/security a échoué ; ouvre l'invite système du trousseau")
-            default:
-                EmptyView()
-            }
+            action(for: error)
         }
     }
 
@@ -836,7 +841,9 @@ enum PlanText {
 enum AccountMenu {
     static func make(model: AccountsModel, id: UUID) -> NSMenu {
         let menu = NSMenu()
-        menu.addItem(ClosureMenuItem("Reconnecter…") { model.presentReconnect(id) })
+        if ReconnectRule.shouldOffer(model.states[id]?.lastError) {
+            menu.addItem(ClosureMenuItem("Reconnecter…") { model.presentReconnect(id) })
+        }
         menu.addItem(ClosureMenuItem("Renommer…") { model.presentRename(id) })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("Retirer…") { model.presentRemove(id) })

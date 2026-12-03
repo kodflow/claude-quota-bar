@@ -6,9 +6,8 @@ import SwiftUI
 
 /// État observable de l'app : comptes suivis, état de chaque compte, compte actif, boucles.
 ///
-/// TODO(T5) : renouvellement délégué. Quand `expiresAt` est à moins de 5 min ou après un 401,
-/// lancer `claude -p "/usage"` avec la variable du compte (commande de l'addendum T0),
-/// attendre que l'entrée trousseau change, puis relire. L'app n'écrit jamais dans le trousseau.
+/// Les jetons sont renouvelés par `claude` lui-même (`DelegatedRefresher`) avant leur
+/// expiration ; l'app n'écrit jamais dans le trousseau.
 /// TODO(T6) : notifications à 80 % / 95 %, lancement au démarrage (SMAppService), réglage de l'intervalle.
 @MainActor
 final class AccountsModel: ObservableObject {
@@ -24,6 +23,10 @@ final class AccountsModel: ObservableObject {
     @Published private(set) var clock = Date()
 
     let plan = PollPlan()
+    let refreshPolicy = RefreshPolicy()
+    private let refresher = DelegatedRefresher(policy: RefreshPolicy(), probeDir: DelegatedRefresher.defaultProbeDir)
+    /// Comptes dont une lecture est en cours : verrou par compte, renouvellement compris.
+    private var polling: Set<UUID> = []
     let home: String
     let usageRoot: String
     let isDemo: Bool
@@ -311,38 +314,72 @@ final class AccountsModel: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 await self.poll(id, allowUI: false)
                 guard let state = self.states[id] else { return }
-                delay = self.plan.nextDelay(after: state)
-                if cycle == 0 { delay += self.plan.staggerOffset(index: index, count: max(1, self.accounts.count)) }
+                delay = self.plan.nextDelay(after: state, now: Date(), refresh: self.refreshPolicy)
+                // Décalage au premier tour seulement, et jamais au détriment d'un renouvellement.
+                if cycle == 0, delay >= self.plan.interval {
+                    delay += self.plan.staggerOffset(index: index, count: max(1, self.accounts.count))
+                }
                 cycle += 1
                 self.states[id]?.nextAttemptAt = Date().addingTimeInterval(delay)
             }
         }
     }
 
+    /// Lecture d'un compte. Le jeton proche de l'expiration (ou refusé en 401) est d'abord
+    /// renouvelé par `claude` lui-même (`DelegatedRefresher`), puis l'usage est relu. Une seule
+    /// lecture à la fois par compte : c'est aussi le verrou du renouvellement.
     private func poll(_ id: UUID, allowUI: Bool) async {
+        guard accounts.contains(where: { $0.id == id }), !polling.contains(id) else { return }
+        polling.insert(id)
+        defer { polling.remove(id) }
         guard let account = accounts.first(where: { $0.id == id }) else { return }
         var state = states[id] ?? AccountPollState()
 
-        let credentials = await keychain.read(account: account, allowUI: allowUI)
-        let now = Date()
-        switch credentials {
+        switch await keychain.read(account: account, allowUI: allowUI) {
         case .failure(let error):
-            state.recordFailure(error, at: now)
-        case .success(let creds):
-            state.subscriptionType = creds.subscriptionType
-            state.rateLimitTier = creds.rateLimitTier
+            state.recordFailure(error, at: Date())
+        case .success(var creds):
+            // Jeton renouvelé ailleurs (une session claude) : le backoff n'a plus lieu d'être.
+            if !state.refresh.inProgress, RefreshPolicy.didAdvance(before: state.tokenExpiresAt, after: creds.expiresAt),
+               state.tokenExpiresAt != nil {
+                state.refresh.recordSuccess(at: Date())
+            }
+            remember(creds, in: &state)
             if !creds.hasRefreshToken {
-                state.recordFailure(.loginRequired, at: now)
-            } else if creds.isExpired(at: now) {
-                // TODO(T5) : déclencher ici le renouvellement délégué à claude.
-                state.recordFailure(.tokenExpired, at: now)
-            } else {
-                switch await client.fetch(token: creds.accessToken) {
-                case .success(let snapshot):
-                    state.recordSuccess(snapshot, at: Date())
-                case .failure(let error):
-                    state.recordFailure(AccountError(error), at: Date())
+                state.recordFailure(.loginRequired, at: Date())
+                break
+            }
+            var refreshed = false
+            if refreshPolicy.trigger(expiresAt: creds.expiresAt, hasRefreshToken: true, now: Date()) != nil,
+               let renewed = await delegatedRefresh(account, before: creds, state: &state) {
+                creds = renewed
+                refreshed = true
+            }
+            if creds.isExpired(at: Date()) {
+                state.recordFailure(state.refresh.isDefinitive(policy: refreshPolicy) ? .refreshFailed : .tokenExpired, at: Date())
+                break
+            }
+            var result = await client.fetch(token: creds.accessToken)
+            if case .failure(.unauthorized) = result {
+                if refreshed {
+                    // 401 juste après un renouvellement réussi : le jeton neuf est refusé.
+                    state.refresh.recordRejectedAfterSuccess(at: Date(), policy: refreshPolicy)
+                } else if let renewed = await delegatedRefresh(account, before: creds, state: &state) {
+                    creds = renewed
+                    result = await client.fetch(token: creds.accessToken)
+                    if case .failure(.unauthorized) = result {
+                        state.refresh.recordRejectedAfterSuccess(at: Date(), policy: refreshPolicy)
+                    }
                 }
+            }
+            switch result {
+            case .success(let snapshot):
+                state.refresh.rejectedAfterSuccess = false
+                state.recordSuccess(snapshot, at: Date())
+            case .failure(.unauthorized) where state.refresh.isDefinitive(policy: refreshPolicy):
+                state.recordFailure(.refreshFailed, at: Date())
+            case .failure(let error):
+                state.recordFailure(AccountError(error), at: Date())
             }
         }
         guard accounts.contains(where: { $0.id == id }) else { return }
@@ -350,12 +387,40 @@ final class AccountsModel: ObservableObject {
         writeStatusFile()
     }
 
+    /// Retient l'échéance et la présence du refresh token, jamais leurs valeurs.
+    private func remember(_ creds: OAuthCredentials, in state: inout AccountPollState) {
+        state.subscriptionType = creds.subscriptionType
+        state.rateLimitTier = creds.rateLimitTier
+        state.tokenExpiresAt = creds.expiresAt
+        state.tokenHasRefresh = creds.hasRefreshToken
+    }
+
+    /// Renouvellement délégué : lance `claude -p "/usage"` sur le compte, puis relit l'entrée.
+    /// Renvoie les identifiants relus si `expiresAt` a avancé, nil sinon (échec, backoff en
+    /// cours). Pendant l'exécution, le dernier bon instantané reste affiché avec « renouvellement… ».
+    private func delegatedRefresh(_ account: AccountConfig, before: OAuthCredentials,
+                                  state: inout AccountPollState) async -> OAuthCredentials? {
+        guard state.refresh.begin(at: Date()) else { return nil }
+        states[account.id, default: AccountPollState()].refresh.inProgress = true
+        _ = await refresher.run(account: account)
+        let after = await keychain.read(account: account, allowUI: false)
+        states[account.id]?.refresh.inProgress = false
+        if case .success(let renewed) = after,
+           RefreshPolicy.didAdvance(before: before.expiresAt, after: renewed.expiresAt) {
+            state.refresh.recordSuccess(at: Date())
+            remember(renewed, in: &state)
+            return renewed
+        }
+        state.refresh.recordFailure(at: Date(), policy: refreshPolicy)
+        return nil
+    }
+
     /// Relit un compte tout de suite et relance sa boucle.
     func pollNow(_ id: UUID, allowUI: Bool = false) {
         Task {
             await poll(id, allowUI: allowUI)
             if let index = accounts.firstIndex(where: { $0.id == id }) {
-                let delay = states[id].map { plan.nextDelay(after: $0) } ?? plan.interval
+                let delay = states[id].map { plan.nextDelay(after: $0, now: Date(), refresh: refreshPolicy) } ?? plan.interval
                 states[id]?.nextAttemptAt = Date().addingTimeInterval(delay)
                 startLoop(for: accounts[index], index: index, firstDelay: delay)
             }
@@ -475,8 +540,10 @@ final class AccountsModel: ObservableObject {
         login.present(target: nil)
     }
 
+    /// Le flux de login ne s'ouvre que pour un login vraiment mort (`ReconnectRule`).
     func presentReconnect(_ id: UUID) {
-        guard let account = accounts.first(where: { $0.id == id }) else { return }
+        guard let account = accounts.first(where: { $0.id == id }),
+              ReconnectRule.shouldOffer(states[id]?.lastError) else { return }
         login.present(target: account)
     }
 
