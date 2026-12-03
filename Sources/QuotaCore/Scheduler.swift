@@ -115,6 +115,8 @@ public struct AccountPollState: Sendable, Equatable {
     /// Faits non secrets de la dernière entrée lue, pour planifier le renouvellement.
     public var tokenExpiresAt: Date?
     public var tokenHasRefresh: Bool = false
+    /// Faux quand la dernière lecture du trousseau a échoué : les faits ci-dessus sont en cache.
+    public var credentialsReadable: Bool = false
     public var refresh = RefreshState()
 
     public init() {

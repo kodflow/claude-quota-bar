@@ -151,6 +151,24 @@ public struct CredentialFacts: Sendable, Equatable {
     }
 }
 
+/// Entrée d'identifiants au lancement du login.
+public enum LoginBaseline: Sendable, Equatable {
+    /// Aucune entrée (nouveau compte, ou entrée absente confirmée).
+    case absent
+    case known(CredentialFacts)
+    /// Lecture en échec : on ne sait pas si le compte avait un refresh token.
+    case unknown
+}
+
+/// Résultat d'une relecture des identifiants pendant le login.
+public enum CredentialRead: Sendable, Equatable {
+    case facts(CredentialFacts)
+    /// Entrée absente, confirmé (pas une erreur de lecture).
+    case absent
+    /// Lecture en échec : à refaire, rien n'est conclu.
+    case failed
+}
+
 /// Verdict du flux « Reconnecter » quand l'entrée trousseau change.
 public enum LoginOutcome: Sendable, Equatable {
     /// Rien d'exploitable encore (pas de refresh token, `expiresAt` inchangé) : attendre.
@@ -159,18 +177,65 @@ public enum LoginOutcome: Sendable, Equatable {
     case loggedIn
     /// `claude` a seulement renouvelé un jeton encore valide au lancement : pas de reconnexion.
     case renewedOnly
+    /// L'entrée de départ était illisible : identifiants mis à jour, sans pouvoir dire si
+    /// c'est un login ou un simple renouvellement.
+    case updated
 
     /// `before` : l'entrée au lancement du login ; `after` : l'entrée relue après changement.
     /// Un refresh token présent et un jeton encore valide au départ : un changement est un
     /// renouvellement fait au démarrage de `claude`, pas un login. Jeton expiré avec refresh
     /// token : le flux n'est ouvert qu'après un renouvellement délégué définitivement en échec,
     /// donc l'ancien refresh token est mort et une nouvelle entrée vaut login.
-    public static func classify(before: CredentialFacts?, after: CredentialFacts?, startedAt: Date) -> LoginOutcome {
+    public static func classify(before: LoginBaseline, after: CredentialFacts?, startedAt: Date) -> LoginOutcome {
         guard let after, after.hasRefreshToken else { return .pending }
-        guard let before, before.hasRefreshToken else { return .loggedIn }
-        guard RefreshPolicy.didAdvance(before: before.expiresAt, after: after.expiresAt) else { return .pending }
-        if let expiresAt = before.expiresAt, expiresAt > startedAt { return .renewedOnly }
-        return .loggedIn
+        switch before {
+        case .absent:
+            return .loggedIn
+        case .unknown:
+            return .updated
+        case .known(let before):
+            guard before.hasRefreshToken else { return .loggedIn }
+            guard RefreshPolicy.didAdvance(before: before.expiresAt, after: after.expiresAt) else { return .pending }
+            if let expiresAt = before.expiresAt, expiresAt > startedAt { return .renewedOnly }
+            return .loggedIn
+        }
+    }
+}
+
+/// Surveillance de l'entrée trousseau pendant le login. Une date de modification n'est
+/// consommée que si la relecture a abouti : une lecture en échec sera refaite au tour suivant
+/// (et au contrôle de fin de processus), sans perdre le changement.
+public struct LoginWatch: Sendable {
+    public let baseline: LoginBaseline
+    public let startedAt: Date
+    public private(set) var lastSeen: Date?
+
+    public init(baseline: LoginBaseline, startedAt: Date, lastSeen: Date?) {
+        self.baseline = baseline
+        self.startedAt = startedAt
+        self.lastSeen = lastSeen
+    }
+
+    /// Vrai si la date de modification est nouvelle : les identifiants sont alors à relire.
+    public func isNew(_ modifiedAt: Date?) -> Bool {
+        guard let modifiedAt else { return false }
+        return lastSeen == nil || modifiedAt > lastSeen!
+    }
+
+    /// Verdict d'une relecture faite pour la date `modifiedAt`. Une lecture en échec ne
+    /// consomme pas la date : le changement reste à relire.
+    public mutating func record(modifiedAt: Date?, read: CredentialRead) -> LoginOutcome {
+        guard let modifiedAt, isNew(modifiedAt) else { return .pending }
+        switch read {
+        case .failed:
+            return .pending
+        case .absent:
+            lastSeen = modifiedAt
+            return .pending
+        case .facts(let facts):
+            lastSeen = modifiedAt
+            return LoginOutcome.classify(before: baseline, after: facts, startedAt: startedAt)
+        }
     }
 }
 
@@ -204,16 +269,25 @@ public enum DelegatedRefreshCommand {
 }
 
 extension PollPlan {
-    /// Délai jusqu'à la relecture suivante, avancé pour que le renouvellement parte vers
-    /// `expiresAt - scheduleLead`, jamais avant la fin d'un backoff de renouvellement.
+    /// Délai jusqu'à la relecture suivante. Un 429 garde la priorité ; une lecture du trousseau
+    /// en échec garde le délai normal (pas d'accélération sur des faits en cache). Sinon le
+    /// réveil le plus proche parmi : l'intervalle, `expiresAt - scheduleLead` (jamais avant la
+    /// fin d'un backoff de renouvellement), et un nouvel essai de renouvellement en attente
+    /// (après un 401, par exemple) à `nextAllowedAt`.
     public func nextDelay(after state: AccountPollState, now: Date, refresh policy: RefreshPolicy) -> TimeInterval {
         let base = nextDelay(after: state)
         if case .rateLimited = state.lastError { return base }
-        guard state.tokenHasRefresh, let expiresAt = state.tokenExpiresAt else { return base }
-        var wake = expiresAt.addingTimeInterval(-policy.scheduleLead).timeIntervalSince(now)
-        if let next = state.refresh.nextAllowedAt {
-            wake = max(wake, next.timeIntervalSince(now))
+        guard state.credentialsReadable, state.tokenHasRefresh else { return base }
+        var delay = base
+        let retry = state.refresh.nextAllowedAt.map { $0.timeIntervalSince(now) }
+        if let expiresAt = state.tokenExpiresAt {
+            var wake = expiresAt.addingTimeInterval(-policy.scheduleLead).timeIntervalSince(now)
+            if let retry { wake = max(wake, retry) }
+            delay = min(delay, max(policy.minimumDelay, wake))
         }
-        return min(base, max(policy.minimumDelay, wake))
+        if let retry, retry > 0, state.refresh.consecutiveFailures > 0 {
+            delay = min(delay, max(policy.minimumDelay, retry))
+        }
+        return delay
     }
 }

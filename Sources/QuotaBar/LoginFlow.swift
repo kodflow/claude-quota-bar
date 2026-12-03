@@ -25,6 +25,8 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     /// Compte à reconnecter ; nil pour un nouveau compte.
     @Published private(set) var target: AccountConfig?
     @Published private(set) var dirShown = ""
+    /// Vrai quand l'entrée de départ était illisible : « identifiants mis à jour », pas « connecté ».
+    @Published private(set) var updatedOnly = false
 
     weak var model: AccountsModel?
     private var window: NSWindow?
@@ -138,7 +140,7 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     private func run(account: AccountConfig, isNew: Bool) async {
         guard let model else { return }
         let baseline = await model.keychain.entryModificationDate(for: account)
-        let before = Self.facts(await model.keychain.read(account: account, allowUI: false))
+        let startFacts = await self.baseline(for: account)
         let loginStarted = Date()
 
         let shell: LoginShell
@@ -180,14 +182,14 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         let started = Date()
         phase = .waiting(since: started)
 
-        var lastSeen = baseline
+        var watch = LoginWatch(baseline: startFacts, startedAt: loginStarted, lastSeen: baseline)
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: UInt64(Self.pollInterval * 1_000_000_000))
             if Task.isCancelled { return }
-            if await judgeChange(account: account, isNew: isNew, before: before, since: &lastSeen, startedAt: loginStarted) { return }
+            if await judgeChange(account: account, isNew: isNew, watch: &watch) { return }
             if !process.isRunning {
                 // Dernière chance : l'entrée a pu être écrite juste avant la sortie.
-                if await judgeChange(account: account, isNew: isNew, before: before, since: &lastSeen, startedAt: loginStarted) { return }
+                if await judgeChange(account: account, isNew: isNew, watch: &watch) { return }
                 let detail = buffer.tail(lines: 3)
                 fail("claude auth login s'est arrêté (code \(process.terminationStatus)) sans écrire de login utilisable."
                      + (detail.isEmpty ? "" : "\n\(detail)"))
@@ -202,16 +204,21 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     /// Juge un changement de l'entrée trousseau ; vrai si le flux est terminé.
-    private func judgeChange(account: AccountConfig, isNew: Bool, before: CredentialFacts?,
-                             since lastSeen: inout Date?, startedAt: Date) async -> Bool {
-        guard let model, let date = await model.keychain.entryModificationDate(for: account),
-              lastSeen == nil || date > lastSeen! else { return false }
-        lastSeen = date
-        let after = Self.facts(await model.keychain.read(account: account, allowUI: false))
-        switch LoginOutcome.classify(before: before, after: after, startedAt: startedAt) {
+    private func judgeChange(account: AccountConfig, isNew: Bool, watch: inout LoginWatch) async -> Bool {
+        guard let model else { return false }
+        let modified = await model.keychain.entryModificationDate(for: account)
+        guard watch.isNew(modified) else { return false }
+        let read = Self.read(await model.keychain.read(account: account, allowUI: false))
+        switch watch.record(modifiedAt: modified, read: read) {
         case .pending:
             return false
         case .loggedIn:
+            updatedOnly = false
+            succeed(account: account, isNew: isNew)
+            return true
+        case .updated:
+            // Entrée de départ illisible : on ne prétend pas à une reconnexion.
+            updatedOnly = true
             succeed(account: account, isNew: isNew)
             return true
         case .renewedOnly:
@@ -220,9 +227,30 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private static func facts(_ result: Result<OAuthCredentials, AccountError>) -> CredentialFacts? {
-        if case .success(let credentials) = result { return CredentialFacts(credentials) }
-        return nil
+    /// Entrée au lancement : absente, connue, ou inconnue si la lecture échoue (deux essais,
+    /// puis les derniers faits non secrets vus par le modèle, s'il en a).
+    private func baseline(for account: AccountConfig) async -> LoginBaseline {
+        guard let model else { return .unknown }
+        for attempt in 0..<2 {
+            switch Self.read(await model.keychain.read(account: account, allowUI: false)) {
+            case .facts(let facts): return .known(facts)
+            case .absent: return .absent
+            case .failed:
+                if attempt == 0 { try? await Task.sleep(nanoseconds: 500_000_000) }
+            }
+        }
+        if let state = model.states[account.id], state.tokenExpiresAt != nil {
+            return .known(CredentialFacts(hasRefreshToken: state.tokenHasRefresh, expiresAt: state.tokenExpiresAt))
+        }
+        return .unknown
+    }
+
+    private static func read(_ result: Result<OAuthCredentials, AccountError>) -> CredentialRead {
+        switch result {
+        case .success(let credentials): return .facts(CredentialFacts(credentials))
+        case .failure(.credentialsNotFound): return .absent
+        case .failure: return .failed
+        }
     }
 
     /// Le jeton était encore valide et `claude` l'a seulement renouvelé : on le dit, sans
@@ -371,7 +399,7 @@ struct LoginView: View {
                         .keyboardShortcut(.cancelAction)
                 }
             case .succeeded:
-                Label("Connecté. Lecture des quotas…", systemImage: "checkmark.circle.fill")
+                Label(controller.updatedOnly ? "Identifiants mis à jour. Lecture des quotas…" : "Connecté. Lecture des quotas…", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(Palette.green)
             case .renewed:
                 Label("Jeton renouvelé, pas besoin de reconnexion.", systemImage: "arrow.clockwise.circle.fill")

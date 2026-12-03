@@ -337,6 +337,7 @@ final class AccountsModel: ObservableObject {
 
         switch await keychain.read(account: account, allowUI: allowUI) {
         case .failure(let error):
+            state.credentialsReadable = false
             state.recordFailure(error, at: Date())
         case .success(var creds):
             // Jeton renouvelé ailleurs (une session claude) : le backoff n'a plus lieu d'être.
@@ -393,6 +394,7 @@ final class AccountsModel: ObservableObject {
         state.rateLimitTier = creds.rateLimitTier
         state.tokenExpiresAt = creds.expiresAt
         state.tokenHasRefresh = creds.hasRefreshToken
+        state.credentialsReadable = true
     }
 
     /// Renouvellement délégué : lance `claude -p "/usage"` sur le compte, puis relit l'entrée.
@@ -400,10 +402,14 @@ final class AccountsModel: ObservableObject {
     /// cours). Pendant l'exécution, le dernier bon instantané reste affiché avec « renouvellement… ».
     private func delegatedRefresh(_ account: AccountConfig, before: OAuthCredentials,
                                   state: inout AccountPollState) async -> OAuthCredentials? {
-        guard state.refresh.begin(at: Date()) else { return nil }
-        states[account.id, default: AccountPollState()].refresh.inProgress = true
+        // Le compte a pu être retiré pendant la lecture du trousseau : pas de renouvellement
+        // pour un compte qui n'est plus suivi, et aucun état recréé pour lui.
+        guard accounts.contains(where: { $0.id == account.id }), state.refresh.begin(at: Date()) else { return nil }
+        if states[account.id] == nil { states[account.id] = state }
+        states[account.id]?.refresh.inProgress = true
         _ = await refresher.run(account: account)
         let after = await keychain.read(account: account, allowUI: false)
+        guard accounts.contains(where: { $0.id == account.id }) else { return nil }
         states[account.id]?.refresh.inProgress = false
         if case .success(let renewed) = after,
            RefreshPolicy.didAdvance(before: before.expiresAt, after: renewed.expiresAt) {

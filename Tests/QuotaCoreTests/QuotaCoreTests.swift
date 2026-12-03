@@ -804,17 +804,17 @@ private func stack(_ heights: [Double]) -> (rows: [ClosedRange<Double>], content
     let fresh = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
 
     // Nouveau compte ou login mort : une entrée avec refresh token est un login.
-    #expect(LoginOutcome.classify(before: nil, after: fresh, startedAt: start) == .loggedIn)
-    #expect(LoginOutcome.classify(before: dead, after: fresh, startedAt: start) == .loggedIn)
+    #expect(LoginOutcome.classify(before: .absent, after: fresh, startedAt: start) == .loggedIn)
+    #expect(LoginOutcome.classify(before: .known(dead), after: fresh, startedAt: start) == .loggedIn)
     // Toujours sans refresh token : on attend.
-    #expect(LoginOutcome.classify(before: dead, after: dead, startedAt: start) == .pending)
-    #expect(LoginOutcome.classify(before: nil, after: nil, startedAt: start) == .pending)
+    #expect(LoginOutcome.classify(before: .known(dead), after: dead, startedAt: start) == .pending)
+    #expect(LoginOutcome.classify(before: .absent, after: nil, startedAt: start) == .pending)
     // Jeton encore valide au lancement, renouvelé par claude : pas une reconnexion.
-    #expect(LoginOutcome.classify(before: valid, after: fresh, startedAt: start) == .renewedOnly)
+    #expect(LoginOutcome.classify(before: .known(valid), after: fresh, startedAt: start) == .renewedOnly)
     // Entrée réécrite sans avancer l'échéance : rien de nouveau.
-    #expect(LoginOutcome.classify(before: valid, after: valid, startedAt: start) == .pending)
+    #expect(LoginOutcome.classify(before: .known(valid), after: valid, startedAt: start) == .pending)
     // Jeton expiré après un renouvellement délégué en échec : l'ancien refresh token est mort.
-    #expect(LoginOutcome.classify(before: expired, after: fresh, startedAt: start) == .loggedIn)
+    #expect(LoginOutcome.classify(before: .known(expired), after: fresh, startedAt: start) == .loggedIn)
 }
 
 @Test func delegatedRefreshEnvironmentStripsTokensAndTargetsTheAccount() {
@@ -855,6 +855,7 @@ private func stack(_ heights: [Double]) -> (rows: [ClosedRange<Double>], content
     var state = AccountPollState()
     state.recordSuccess(UsageSnapshot(), at: now)
     state.tokenHasRefresh = true
+    state.credentialsReadable = true
 
     // Échéance lointaine : intervalle normal.
     state.tokenExpiresAt = now.addingTimeInterval(3600)
@@ -875,4 +876,75 @@ private func stack(_ heights: [Double]) -> (rows: [ClosedRange<Double>], content
     state.tokenHasRefresh = true
     state.recordFailure(.rateLimited(retryAfter: nil), at: now)
     #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 60)
+}
+
+@Test func unreadableLoginBaselineIsNeverTakenForAMissingRefreshToken() {
+    let start = Date(timeIntervalSince1970: 3_000_000)
+    let fresh = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
+    // Lecture de départ en échec : ni « connecté » ni « renouvelé », seulement « mis à jour ».
+    #expect(LoginOutcome.classify(before: .unknown, after: fresh, startedAt: start) == .updated)
+    #expect(LoginOutcome.classify(before: .unknown, after: nil, startedAt: start) == .pending)
+    // Entrée absente confirmée : vrai login.
+    #expect(LoginOutcome.classify(before: .absent, after: fresh, startedAt: start) == .loggedIn)
+}
+
+@Test func loginWatchKeepsAChangeWhoseReadFailed() {
+    let start = Date(timeIntervalSince1970: 3_000_000)
+    let baselineDate = start.addingTimeInterval(-3600)
+    let written = start.addingTimeInterval(30)
+    let fresh = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
+    var watch = LoginWatch(baseline: .known(CredentialFacts(hasRefreshToken: false, expiresAt: nil)),
+                           startedAt: start, lastSeen: baselineDate)
+    // Entrée inchangée : rien à relire.
+    #expect(!watch.isNew(baselineDate))
+    #expect(watch.record(modifiedAt: baselineDate, read: .facts(fresh)) == .pending)
+    // Nouvelle écriture mais relecture en échec : la date n'est pas consommée.
+    #expect(watch.isNew(written))
+    #expect(watch.record(modifiedAt: written, read: .failed) == .pending)
+    #expect(watch.lastSeen == baselineDate)
+    #expect(watch.isNew(written))
+    // Relue au tour suivant (ou au contrôle de fin de processus) : le login est reconnu.
+    #expect(watch.record(modifiedAt: written, read: .facts(fresh)) == .loggedIn)
+    #expect(watch.lastSeen == written)
+    #expect(!watch.isNew(written))
+    // Une entrée confirmée absente consomme la date sans conclure.
+    var empty = LoginWatch(baseline: .absent, startedAt: start, lastSeen: nil)
+    #expect(empty.record(modifiedAt: written, read: .absent) == .pending)
+    #expect(!empty.isNew(written))
+}
+
+@Test func failedKeychainReadKeepsTheNormalErrorDelay() {
+    let plan = PollPlan(interval: 300)
+    let policy = RefreshPolicy()
+    let now = Date(timeIntervalSince1970: 3_000_000)
+    var state = AccountPollState()
+    state.tokenHasRefresh = true
+    state.tokenExpiresAt = now.addingTimeInterval(60)
+    state.credentialsReadable = true
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 5)
+    // Lecture en échec : faits en cache, pas de boucle à 5 s.
+    state.credentialsReadable = false
+    state.recordFailure(.keychainInteractionRequired, at: now)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 300)
+}
+
+@Test func pendingRenewalRetryAfter401IsScheduledAtNextAllowedAt() {
+    let plan = PollPlan(interval: 300)
+    let policy = RefreshPolicy()
+    let now = Date(timeIntervalSince1970: 3_000_000)
+    var state = AccountPollState()
+    state.tokenHasRefresh = true
+    state.credentialsReadable = true
+    state.tokenExpiresAt = now.addingTimeInterval(3600)
+    // 401, renouvellement en échec : nouvel essai dans 1 min, pas au réveil d'avant expiration.
+    let begun = state.refresh.begin(at: now)
+    #expect(begun)
+    state.refresh.recordFailure(at: now, policy: policy)
+    state.recordFailure(.unauthorized, at: now)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 60)
+    // Le 429 garde la priorité.
+    state.recordFailure(.rateLimited(retryAfter: nil), at: now)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 60 * 1)
+    state.recordFailure(.rateLimited(retryAfter: 600), at: now)
+    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 600)
 }
