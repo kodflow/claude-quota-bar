@@ -83,6 +83,28 @@ make app && open QuotaBar.app
   chaque build : l'autorisation est à redonner après une reconstruction.
 - Lecture toutes les 5 min, comptes décalés, backoff exponentiel sur 429 ; le dernier
   bon état reste affiché avec « vu il y a X ».
+- **Renouvellement délégué des jetons** : l'app n'appelle jamais l'endpoint OAuth et
+  n'écrit jamais dans le trousseau (le refresh tourne avec rotation : fait hors de Claude
+  Code, il ferait perdre le login). Quand `expiresAt` est à moins de 5 min, dépassé, ou
+  après un 401, et que le refresh token n'est pas vide, elle lance en arrière-plan, sans
+  navigateur, `claude -p "/usage" --no-session-persistence --strict-mcp-config --settings
+  '{"disableAllHooks":true,"remoteControlAtStartup":false}'` avec la variable du compte
+  (`CLAUDE_SECURESTORAGE_CONFIG_DIR` ou `CLAUDE_CONFIG_DIR`), `DISABLE_AUTOUPDATER=1`, sans
+  aucune variable `ANTHROPIC_*` ni `CLAUDE_CODE_OAUTH_TOKEN`, entrée et sorties sur
+  `/dev/null`, dans un dossier vide `~/Library/Application Support/QuotaBar/probe`. `/usage`
+  est local et ne consomme pas de quota ; Claude Code renouvelle sous ses propres verrous.
+  Au bout de 45 s, le groupe de processus est tué. Succès = `expiresAt` qui avance, relu
+  dans le trousseau (le code de sortie ne compte pas), puis l'usage est relu. Un seul
+  renouvellement à la fois par compte ; après un échec, nouvel essai après 1 min, 5 min,
+  puis 15 min. Une relecture est planifiée vers `expiresAt - 4 min` : tant que l'app
+  tourne, le jeton n'expire pas. Pendant le renouvellement, le dernier bon instantané reste
+  affiché avec « Renouvellement du jeton… ».
+- **Reconnecter** (bouton et menu `…`) n'apparaît que pour un login vraiment mort :
+  refresh token vide, aucun identifiant, ou renouvellement délégué en échec définitif
+  (3 essais sans que `expiresAt` avance, ou 401 juste après un renouvellement réussi).
+  Si, au lancement du login, `claude` renouvelle seulement un jeton encore valide, la
+  fenêtre l'indique (« Jeton renouvelé, pas besoin de reconnexion ») au lieu de
+  « Connecté ».
 - Diagnostic : `QUOTABAR_SNAPSHOT=/tmp/popover.png QuotaBar.app/Contents/MacOS/QuotaBar`
   rend le popover en image après chaque lecture (rendu hors écran, sans flou).
 - Capture de la vraie fenêtre : `QUOTABAR_DEBUG=1 QUOTABAR_DEBUG_FILE=/tmp/qb.txt` active
@@ -93,5 +115,5 @@ make app && open QuotaBar.app
 - `QUOTABAR_DEMO_ACCOUNTS=n` (1 à 10, ou `QUOTABAR_DEMO=1` pour 5) charge des comptes fictifs,
   sans appel ni écriture ; `QUOTABAR_FORCE_HOVER=<slug>` ouvre d'office la ligne de ce compte.
 
-Pas encore fait : renouvellement délégué des jetons (T5), notifications 80/95 %,
-lancement au démarrage, réglage de l'intervalle (T6).
+Pas encore fait : notifications 80/95 %, lancement au démarrage, réglage de
+l'intervalle (T6).
