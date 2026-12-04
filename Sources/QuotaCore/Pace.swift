@@ -149,7 +149,8 @@ public struct AccountUrgency: Sendable, Equatable {
 /// Couleur de chaque fenêtre d'un compte, pour les puces de la barre de menus.
 public enum WindowTones {
     /// Une couleur par fenêtre exposée, session d'abord, puis semaine et semaines par modèle.
-    /// Sans données, deux puces grises (nil) : session et semaine.
+    /// Sans aucune donnée, deux puces grises (nil) d'attente ; sinon seulement les fenêtres
+    /// renvoyées par l'API.
     public static func of(_ snapshot: UsageSnapshot?, now: Date) -> [PaceTone?] {
         guard let snapshot, !snapshot.isEmpty else { return [nil, nil] }
         return snapshot.windows.map { tone(of: $0, now: now) }
@@ -172,7 +173,8 @@ public enum StableOrder {
 }
 
 /// Puces de la barre de menus : celles du compte actif, une par fenêtre dans l'ordre des barres
-/// du popover (session, semaine, semaines par modèle), de la même couleur que ces barres.
+/// du popover (session si l'API en renvoie une, semaine, semaines par modèle), de la même
+/// couleur que ces barres.
 /// L'ancien réglage « afficher le plus chargé » faisait montrer un autre compte que la carte
 /// active : les puces ne suivent plus que le compte actif.
 public enum MenuBarSelection {
@@ -182,47 +184,37 @@ public enum MenuBarSelection {
         active ?? (accounts.count == 1 ? accounts.first : nil)
     }
 
-    /// Une puce par barre de `BarList.bars`, de la couleur de cette barre ; deux puces grises
-    /// sans données.
+    /// Une puce par barre de `BarList.bars`, de la couleur de cette barre : une fenêtre absente
+    /// de l'API n'a ni barre ni puce. Deux puces grises (nil) seulement sans aucune donnée.
     public static func tones(_ snapshot: UsageSnapshot?, now: Date) -> [PaceTone?] {
         guard let snapshot, !snapshot.isEmpty else { return [nil, nil] }
-        // Session absente : puce grise (nil), comme sa barre vide.
         return BarList.bars(snapshot).map { $0.tone(now: now) }
     }
 }
 
 /// Liste ordonnée des barres d'un compte, seule source des barres du popover et des puces de
-/// la barre de menus : session 5 h toujours en premier, semaine, puis une semaine par modèle.
-/// `is_active` n'entre pas en compte : il ne dit pas qu'une fenêtre est vide (relevé,
+/// la barre de menus : session 5 h, semaine, puis une semaine par modèle. Seules les fenêtres
+/// renvoyées par l'API ont une barre : certains comptes n'ont pas de session 5 h (ni entrée
+/// `session` dans `limits[]`, ni `five_hour`), ils n'en affichent pas. Une fenêtre présente
+/// reste affichée telle quelle, même à 0 %, sans reset, ou avec `is_active` faux (relevé :
 /// session à 1 % et Fable avec `is_active: false`, toutes deux réelles).
 public enum BarList {
     public struct Bar: Equatable, Sendable {
         public let title: String
-        /// Nil pour une session que l'API n'a pas renvoyée : barre vide grise, sans pourcentage.
-        public let window: QuotaWindow?
-        /// Explication de la barre vide.
-        public let emptyNote: String?
+        public let window: QuotaWindow
 
-        /// Couleur de la barre et de sa puce ; nil (gris) pour une fenêtre absente.
-        public func tone(now: Date) -> PaceTone? { window.map { WindowTones.tone(of: $0, now: now) } }
+        /// Couleur de la barre et de sa puce.
+        public func tone(now: Date) -> PaceTone { WindowTones.tone(of: window, now: now) }
     }
 
     public static let sessionTitle = "Session 5 h"
-    public static let noSession = "aucune session en cours"
-    public static let sessionBlocked = "bloquée par la semaine"
 
     public static func bars(_ snapshot: UsageSnapshot) -> [Bar] {
-        guard !snapshot.isEmpty else { return [] }
         var bars: [Bar] = []
-        if let session = snapshot.session {
-            bars.append(Bar(title: sessionTitle, window: session, emptyNote: nil))
-        } else {
-            let blocked = (snapshot.weekly?.percent ?? 0) >= 100
-            bars.append(Bar(title: sessionTitle, window: nil, emptyNote: blocked ? sessionBlocked : noSession))
-        }
-        if let weekly = snapshot.weekly { bars.append(Bar(title: "Semaine", window: weekly, emptyNote: nil)) }
+        if let session = snapshot.session { bars.append(Bar(title: sessionTitle, window: session)) }
+        if let weekly = snapshot.weekly { bars.append(Bar(title: "Semaine", window: weekly)) }
         for window in snapshot.scoped {
-            bars.append(Bar(title: "Semaine \(window.label.capitalized)", window: window, emptyNote: nil))
+            bars.append(Bar(title: "Semaine \(window.label.capitalized)", window: window))
         }
         return bars
     }

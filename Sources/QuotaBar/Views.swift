@@ -77,7 +77,8 @@ struct GlassBackground: View {
 
 // MARK: - Barre de menus
 
-/// Une puce par fenêtre du compte actif : session, semaine, semaines par modèle, chacune de la
+/// Une puce par fenêtre renvoyée pour le compte actif (session s'il en a une, semaine, semaines
+/// par modèle), chacune de la
 /// couleur de la barre correspondante du popover (`MenuBarSelection.tones`), grise sans données. Pas de texte. L'image n'est
 /// pas un gabarit, sinon la barre de menus la rendrait monochrome.
 @MainActor
@@ -727,7 +728,7 @@ struct AccountDetails: View {
                     Text("Aucun quota renvoyé par l'API pour ce forfait").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
                 ForEach(Array(BarList.bars(snapshot).enumerated()), id: \.offset) { _, row in
-                    WindowBarView(bar: row, now: now, deltaVersusActive: row.window.flatMap(delta(for:)))
+                    WindowBarView(bar: row, now: now, deltaVersusActive: delta(for: row.window))
                 }
             } else if state?.lastError == nil, state?.refresh.inProgress != true {
                 Text("Lecture en cours…").font(.system(size: 11)).foregroundStyle(Palette.muted)
@@ -934,7 +935,6 @@ struct QuotaProgressBar: View {
 
 /// Une fenêtre, mise en page unique pour la carte active et la ligne ouverte :
 /// libellé, écart au rythme et % ; la barre sur toute la largeur ; début, projection et reset.
-/// Une fenêtre absente (session sans session en cours) garde la même mise en page, barre vide.
 struct WindowBarView: View {
     let bar: BarList.Bar
     let now: Date
@@ -943,8 +943,8 @@ struct WindowBarView: View {
 
     var body: some View {
         let window = bar.window
-        let pace = window.flatMap { Pace(window: $0, now: now) }
-        let color = window.map { Palette.tone(WindowTones.tone(of: $0, now: now)) } ?? Palette.muted
+        let pace = Pace(window: window, now: now)
+        let color = Palette.tone(WindowTones.tone(of: window, now: now))
         VStack(alignment: .leading, spacing: BarTokens.lineSpacing) {
             HStack(spacing: 8) {
                 Text(bar.title).font(BarTokens.titleFont).foregroundStyle(Palette.text.opacity(0.8)).lineLimit(1)
@@ -955,22 +955,22 @@ struct WindowBarView: View {
                         .foregroundStyle(color)
                         .help(Self.help(pace: pace, versusActive: deltaVersusActive))
                 }
-                Text(window.map { "\(Int($0.percent.rounded()))%" } ?? "–")
+                Text("\(Int(window.percent.rounded()))%")
                     .font(BarTokens.valueFont)
-                    .foregroundStyle(window == nil ? Palette.muted : color)
+                    .foregroundStyle(color)
                     .frame(width: BarTokens.percentWidth, alignment: .trailing)
             }
             .frame(height: 15)
             QuotaProgressBar(window: window, now: now)
             HStack(spacing: 4) {
-                if let pace, let window {
+                if let pace {
                     Text(Self.stamp(pace.start, kind: window.kind, now: now))
                     Spacer(minLength: 4)
                     Text(pace.projectionText).foregroundStyle(pace.projection == .onPace ? Palette.muted : color.opacity(0.9))
                     Spacer(minLength: 4)
                     Text(Self.stamp(pace.end, kind: window.kind, now: now))
                 } else {
-                    Text(bar.emptyNote ?? "reset inconnu")
+                    Text("reset inconnu")
                     Spacer()
                 }
             }

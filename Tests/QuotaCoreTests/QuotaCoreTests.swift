@@ -527,14 +527,15 @@ struct FakeTransport: HTTPTransport {
     #expect(bars.map(\.title) == ["Session 5 h", "Semaine", "Semaine Fable"])
     #expect(tones == bars.map { $0.tone(now: now) })
 
-    // Avec plusieurs fenêtres par modèle, sans session : toujours une puce par barre, même ordre.
+    // Avec plusieurs fenêtres par modèle, sans session : une puce par barre, même ordre, et
+    // ni barre ni puce de session.
     let many = UsageSnapshot(
         weekly: QuotaWindow(kind: .weekly, label: "weekly", percent: 100, resetsAt: now.addingTimeInterval(86400)),
         scoped: [QuotaWindow(kind: .scoped, label: "fable", percent: 82, resetsAt: now.addingTimeInterval(86400)),
                  QuotaWindow(kind: .scoped, label: "opus", percent: 5, resetsAt: nil)]
     )
     #expect(MenuBarSelection.tones(many, now: now) == BarList.bars(many).map { $0.tone(now: now) })
-    #expect(BarList.bars(many).map(\.title) == ["Session 5 h", "Semaine", "Semaine Fable", "Semaine Opus"])
+    #expect(BarList.bars(many).map(\.title) == ["Semaine", "Semaine Fable", "Semaine Opus"])
     #expect(MenuBarSelection.tones(nil, now: now) == [nil, nil])
 
     // Les puces suivent le compte actif, jamais le plus chargé (cause du bug : vert, rouge,
@@ -546,7 +547,7 @@ struct FakeTransport: HTTPTransport {
     #expect(MenuBarSelection.account(accounts: [a], active: nil) == a)
 }
 
-// MARK: - Session 5 h toujours affichée
+// MARK: - Session 5 h : affichée seulement si l'API la renvoie
 
 /// Compte A : pas de `five_hour`, aucune session dans limits[], semaine à 100 %.
 let noSessionWeeklyFull = """
@@ -580,26 +581,52 @@ let sessionInactiveFlag = """
 }
 """
 
-@Test func missingSessionStaysFirstAsEmptyGreyBar() throws {
+@Test func accountWithoutSessionShowsNoSessionBarNorDot() throws {
     let snapshot = try decode(noSessionWeeklyFull)
     let now = RFC3339.parse("2026-12-03T01:40:00Z")!
     #expect(snapshot.session == nil)
+    // Aucune barre de session : seulement les fenêtres renvoyées.
     let bars = BarList.bars(snapshot)
-    #expect(bars.map(\.title) == ["Session 5 h", "Semaine", "Semaine Fable"])
-    // Barre vide, sans pourcentage inventé, expliquée par la semaine pleine.
-    #expect(bars[0].window == nil)
-    #expect(bars[0].emptyNote == BarList.sessionBlocked)
-    // Puce grise pour la session ; elle ne compte pas dans le pire rythme.
+    #expect(bars.map(\.title) == ["Semaine", "Semaine Fable"])
+    #expect(bars.allSatisfy { $0.window.kind != .session })
+    // Aucune pastille de session : une pastille colorée par barre, aucune grise.
     let tones = MenuBarSelection.tones(snapshot, now: now)
-    #expect(tones.count == 3)
-    #expect(tones[0] == nil)
-    #expect(tones[1] == .red) // 100 % : épuisée, rouge quel que soit le rythme
-    #expect(AccountUrgency(snapshot: snapshot, now: now)?.window?.kind != .session)
+    #expect(tones.count == 2)
+    #expect(tones.allSatisfy { $0 != nil })
+    #expect(tones[0] == .red) // 100 % : épuisée, rouge quel que soit le rythme
+    #expect(tones == bars.map { $0.tone(now: now) })
+    // Exclue du pire rythme.
+    #expect(AccountUrgency(snapshot: snapshot, now: now)?.window?.kind == .weekly)
 
-    // Sans semaine pleine : « aucune session en cours ».
-    var idle = snapshot
-    idle.weekly?.percent = 40
-    #expect(BarList.bars(idle)[0].emptyNote == BarList.noSession)
+    // Cas relevé : hebdo 41 %, Fable 0 %, pas de session → deux barres, deux pastilles.
+    let relevé = UsageSnapshot(
+        weekly: QuotaWindow(kind: .weekly, label: "weekly", percent: 41, resetsAt: now.addingTimeInterval(4 * 86400)),
+        scoped: [QuotaWindow(kind: .scoped, label: "fable", percent: 0, resetsAt: now.addingTimeInterval(4 * 86400))]
+    )
+    #expect(BarList.bars(relevé).map(\.title) == ["Semaine", "Semaine Fable"])
+    #expect(MenuBarSelection.tones(relevé, now: now).count == 2)
+    #expect(MenuBarSelection.tones(relevé, now: now).allSatisfy { $0 != nil })
+}
+
+@Test func presentSessionAtZeroWithoutResetStaysVisible() throws {
+    // Session renvoyée à 0 % sans `resets_at` : présente, donc affichée.
+    let json = """
+    {
+      "five_hour": null,
+      "limits": [
+        {"kind": "session", "group": "session", "percent": 0, "resets_at": null, "scope": null, "is_active": false},
+        {"kind": "weekly", "group": "weekly", "percent": 12,
+         "resets_at": "2026-12-09T17:00:00Z", "scope": null, "is_active": true}
+      ]
+    }
+    """
+    let snapshot = try decode(json)
+    let now = RFC3339.parse("2026-12-03T09:00:00Z")!
+    #expect(snapshot.session?.percent == 0)
+    #expect(snapshot.session?.resetsAt == nil)
+    let bars = BarList.bars(snapshot)
+    #expect(bars.map(\.title) == ["Session 5 h", "Semaine"])
+    #expect(MenuBarSelection.tones(snapshot, now: now) == [.green, bars[1].tone(now: now)])
 }
 
 @Test func inactiveFlagDoesNotHideRealSession() throws {
@@ -609,7 +636,6 @@ let sessionInactiveFlag = """
     #expect(snapshot.session?.isActive == false)
     let bars = BarList.bars(snapshot)
     #expect(bars.map(\.title) == ["Session 5 h", "Semaine", "Semaine Fable"])
-    #expect(bars.allSatisfy { $0.window != nil && $0.emptyNote == nil })
     // La session compte comme une vraie fenêtre : puce colorée, pas grise.
     #expect(MenuBarSelection.tones(snapshot, now: now).allSatisfy { $0 != nil })
     #expect(MenuBarSelection.tones(snapshot, now: now)[0] == .green)

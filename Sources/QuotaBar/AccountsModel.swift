@@ -624,9 +624,10 @@ final class AccountsModel: ObservableObject {
             let duration = Pace.duration(of: kind)
             return QuotaWindow(kind: kind, label: label, percent: percent, resetsAt: now.addingTimeInterval((1 - elapsed / 100) * duration))
         }
-        let all: [(String, String, (Double, Double), (Double, Double), (Double, Double)?)] = [
+        // Session optionnelle : certains comptes n'ont pas de quota 5 h (ici « Perso 20 »).
+        let all: [(String, String, (Double, Double)?, (Double, Double), (Double, Double)?)] = [
             ("Pro 200", "max", (72, 55), (61, 40), (34, 40)),
-            ("Perso 20", "pro", (30, 60), (22, 40), nil),
+            ("Perso 20", "pro", nil, (41, 40), (0, 40)),
             ("Kodflow CI", "max", (91, 62), (48, 45), (20, 45)),
             ("Démo", "pro", (12, 20), (70, 52), nil),
             ("Labs", "max", (65, 30), (82, 71), nil),
@@ -646,7 +647,7 @@ final class AccountsModel: ObservableObject {
             var state = AccountPollState()
             state.subscriptionType = entry.1
             state.rateLimitTier = entry.1 == "max" ? "default_claude_max_20x" : nil
-            var snapshot = UsageSnapshot(session: window(.session, "session", entry.2.0, elapsed: entry.2.1),
+            var snapshot = UsageSnapshot(session: entry.2.map { window(.session, "session", $0.0, elapsed: $0.1) },
                                          weekly: window(.weekly, "weekly", entry.3.0, elapsed: entry.3.1))
             if let scoped = entry.4 { snapshot.scoped = [window(.scoped, "fable", scoped.0, elapsed: scoped.1)] }
             state.recordSuccess(snapshot, at: now.addingTimeInterval(-60))
