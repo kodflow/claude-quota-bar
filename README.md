@@ -49,9 +49,10 @@ make app && open QuotaBar.app
 - **Barre de menus** : une puce par fenêtre du compte actif (session 5 h, semaine, semaine
   par modèle), dans l'ordre des barres du popover et de la même couleur qu'elles
   (`MenuBarSelection`, testé), grise sans données. Elles suivent toujours le compte actif.
-  La session 5 h est toujours la première barre : absente de la réponse, elle reste une
-  piste vide grise « aucune session en cours » (ou « bloquée par la semaine »), puce grise,
-  hors du pire rythme. `is_active` ne change rien à l'affichage.
+  Seules les fenêtres renvoyées par l'API sont affichées : un compte sans quota de session
+  5 h (ni entrée `session` dans `limits[]`, ni `five_hour`) n'a ni barre ni puce de session,
+  et elle ne compte pas dans le pire rythme. Une fenêtre présente reste affichée telle
+  quelle, même à 0 %, sans reset ou avec `is_active` faux.
 - **Popover** : le compte actif en grand, les autres en lignes réduites (point, nom, mini-barre
   de la pire fenêtre, %), dans un ordre figé tant que le pointeur est dans le popover. Une
   ligne survolée s'ouvre sur place (120 ms d'entrée, 200 ms de sortie) en carte compacte
