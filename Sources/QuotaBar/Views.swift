@@ -185,7 +185,8 @@ struct MenuContent: View {
     /// de l'écran) : carte active et pied restent entiers, seule la liste défile.
     private func rowsMaxHeight(hasRows: Bool) -> CGFloat {
         let fixed = Self.padding * 2 + topHeight + bottomHeight + Self.spacing * 2
-        return max(80, model.maxPanelHeight - fixed)
+        // Réglages ouverts, la liste cède de la place pour que le pied reste dans le panneau.
+        return max(model.settingsOpen ? 48 : 80, model.maxPanelHeight - fixed)
     }
 
     // MARK: États

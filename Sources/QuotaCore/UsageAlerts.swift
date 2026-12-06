@@ -50,7 +50,8 @@ public enum UsageAlerts {
     ///   le plus haut, et les seuils inférieurs sont considérés comme vus.
     /// - Un reset différent (fenêtre renouvelée) réarme la fenêtre ; les clés de l'ancien reset
     ///   sont oubliées pour que l'ensemble ne grossisse pas.
-    /// - Une fenêtre sans `resetsAt` n'est réarmée par rien : une seule alerte par seuil.
+    /// - Un `resetsAt` absent d'une lecture garde le dernier reset connu ; une fenêtre qui n'en a
+    ///   jamais donné n'est réarmée par rien : une seule alerte par seuil.
     public static func evaluate(
         accountID: String,
         accountName: String,
@@ -61,7 +62,11 @@ public enum UsageAlerts {
         var alerts: [UsageAlert] = []
         for window in snapshot.windows {
             let id = "\(window.kind.rawValue):\(window.label)"
-            let reset = window.resetsAt.map { Int(($0.timeIntervalSince1970 / 60).rounded()) }
+            var reset = window.resetsAt.map { Int(($0.timeIntervalSince1970 / 60).rounded()) }
+            // Un `resetsAt` absent d'une lecture n'est pas un reset : on garde le dernier connu.
+            if reset == nil, let known = seen.first(where: { $0.account == accountID && $0.window == id }) {
+                reset = known.reset
+            }
             seen = seen.filter { !($0.account == accountID && $0.window == id && $0.reset != reset) }
             let crossed = thresholds.filter { window.percent >= Double($0) }
             let keys = crossed.map { AlertKey(account: accountID, window: id, reset: reset, threshold: $0) }

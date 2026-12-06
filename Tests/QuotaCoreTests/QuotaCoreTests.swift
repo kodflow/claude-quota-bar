@@ -1143,3 +1143,12 @@ private func alertSnapshot(session: Double?, weekly: Double? = nil, reset: Date?
     #expect(alert.title == "Pro : session à 80 %")
     #expect(alert.body(now: reset.addingTimeInterval(-3600)) == "La fenêtre « session » a atteint 83 % du quota. Reset dans 1 h.")
 }
+
+@Test func alertKeepsLastKnownResetWhenItIsMissingOnce() {
+    let reset = Date(timeIntervalSince1970: 5_000_000)
+    let a = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 85, reset: reset), notified: [])
+    let missing = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 86), notified: a.notified)
+    #expect(missing.alerts.isEmpty)
+    let back = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 87, reset: reset), notified: missing.notified)
+    #expect(back.alerts.isEmpty)
+}

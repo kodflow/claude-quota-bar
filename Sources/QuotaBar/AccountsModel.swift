@@ -314,7 +314,8 @@ final class AccountsModel: ObservableObject {
         let resolved = RefreshInterval.resolve(stored: minutes)
         guard resolved != refreshMinutes else { return }
         refreshMinutes = resolved
-        defaults.set(resolved, forKey: SettingsKey.refreshMinutes)
+        // En démo, les réglages restent en mémoire : rien n'est écrit pour le prochain lancement.
+        if !isDemo { defaults.set(resolved, forKey: SettingsKey.refreshMinutes) }
         plan.interval = RefreshInterval.seconds(minutes: resolved)
         guard !isDemo else { return }
         // Chaque boucle garde son échéance en cours, ramenée au nouvel intervalle si celui-ci est
@@ -333,7 +334,7 @@ final class AccountsModel: ObservableObject {
         notificationError = nil
         guard on else {
             notificationsEnabled = false
-            defaults.set(false, forKey: SettingsKey.notifyEnabled)
+            if !isDemo { defaults.set(false, forKey: SettingsKey.notifyEnabled) }
             return
         }
         guard AlertNotifier.isAvailable else {
@@ -344,7 +345,7 @@ final class AccountsModel: ObservableObject {
             guard let self else { return }
             let granted = await notifier.requestPermission()
             notificationsEnabled = granted
-            defaults.set(granted, forKey: SettingsKey.notifyEnabled)
+            if !isDemo { defaults.set(granted, forKey: SettingsKey.notifyEnabled) }
             if !granted {
                 notificationError = "Notifications refusées : autorisez QuotaBar dans Réglages Système > Notifications."
             }
