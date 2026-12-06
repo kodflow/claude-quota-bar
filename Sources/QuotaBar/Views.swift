@@ -164,6 +164,9 @@ struct MenuContent: View {
                     Text(error).font(.system(size: 11)).foregroundStyle(Palette.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if model.settingsOpen {
+                    SettingsSection(model: model, loginItem: model.loginItem)
+                }
                 footer
             }
             .measureHeight(BottomHeightKey.self)
@@ -231,6 +234,10 @@ struct MenuContent: View {
 
     private func settingsMenu() -> NSMenu {
         let menu = NSMenu()
+        menu.addItem(ClosureMenuItem(model.settingsOpen ? "Masquer les réglages" : "Réglages…") { [model] in
+            model.settingsOpen.toggle()
+        })
+        menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("Importer un dossier existant…") { [model] in model.presentImport() })
         if !model.detected.isEmpty {
             let item = NSMenuItem(title: "Dossiers détectés", action: nil, keyEquivalent: "")

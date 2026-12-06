@@ -8,7 +8,6 @@ import SwiftUI
 ///
 /// Les jetons sont renouvelés par `claude` lui-même (`DelegatedRefresher`) avant leur
 /// expiration ; l'app n'écrit jamais dans le trousseau.
-/// TODO(T6) : notifications à 80 % / 95 %, lancement au démarrage (SMAppService), réglage de l'intervalle.
 @MainActor
 final class AccountsModel: ObservableObject {
     @Published private(set) var accounts: [AccountConfig] = []
@@ -22,7 +21,7 @@ final class AccountsModel: ObservableObject {
     /// Horloge de l'étiquette de barre de menus, avancée toutes les 30 s.
     @Published private(set) var clock = Date()
 
-    let plan = PollPlan()
+    private(set) var plan: PollPlan
     let refreshPolicy = RefreshPolicy()
     private let refresher = DelegatedRefresher(policy: RefreshPolicy(), probeDir: DelegatedRefresher.defaultProbeDir)
     /// Lectures en cours : verrou par compte, renouvellement compris, et lectures autorisées
@@ -37,6 +36,18 @@ final class AccountsModel: ObservableObject {
     let keychain: KeychainReader
     private let client = UsageClient()
     private var loops: [UUID: Task<Void, Never>] = [:]
+
+    // Réglages (T6).
+    private let defaults: UserDefaults
+    @Published private(set) var refreshMinutes: Int
+    @Published private(set) var notificationsEnabled: Bool
+    @Published var settingsOpen = false
+    @Published var notificationError: String?
+    let loginItem = LoginItemController()
+    private let notifier = AlertNotifier()
+    /// Alertes déjà vues (compte, fenêtre, reset, seuil), gardées entre deux lancements pour ne
+    /// pas renotifier au démarrage une fenêtre déjà au-dessus d'un seuil.
+    private var notified: Set<AlertKey>
     private var activeWatch: Task<Void, Never>?
 
     // Survol des lignes : délais d'entrée et de sortie, ordre figé tant que le pointeur est dedans.
@@ -59,8 +70,16 @@ final class AccountsModel: ObservableObject {
     /// `QUOTABAR_FORCE_HOVER=<slug>` : ligne ouverte d'office, le vrai survol ne la referme pas.
     private var hoverPinned = false
 
-    init(store: AccountStore = AccountStore(fileURL: AccountsModel.defaultStoreURL), home: String = NSHomeDirectory()) {
+    init(store: AccountStore = AccountStore(fileURL: AccountsModel.defaultStoreURL), home: String = NSHomeDirectory(),
+         defaults: UserDefaults = .standard) {
         self.store = store
+        self.defaults = defaults
+        let minutes = RefreshInterval.resolve(stored: defaults.object(forKey: SettingsKey.refreshMinutes) as? Int)
+        refreshMinutes = minutes
+        plan = PollPlan(interval: RefreshInterval.seconds(minutes: minutes))
+        notificationsEnabled = defaults.bool(forKey: SettingsKey.notifyEnabled)
+        notified = (defaults.data(forKey: SettingsKey.notifiedKeys))
+            .flatMap { try? JSONDecoder().decode(Set<AlertKey>.self, from: $0) } ?? []
         self.home = home
         usageRoot = (home as NSString).appendingPathComponent(".claude-usage")
         activeFile = ActiveAccountFile(usageRoot: usageRoot)
@@ -90,6 +109,7 @@ final class AccountsModel: ObservableObject {
             lastStoreError = "accounts.json illisible : \(error.localizedDescription)"
         }
         activeSlug = activeFile.read()
+        if notificationsEnabled { notifier.install() }
         if let slug = env["QUOTABAR_FORCE_HOVER"], !slug.isEmpty { pinHover(slug: slug) }
         restartAll()
         watchActiveFile()
@@ -287,6 +307,65 @@ final class AccountsModel: ObservableObject {
         activeSlug = activeFile.read()
     }
 
+    // MARK: - Réglages
+
+    /// Choix de l'intervalle de base : appliqué tout de suite aux boucles, sans relancer l'app.
+    func setRefreshMinutes(_ minutes: Int) {
+        let resolved = RefreshInterval.resolve(stored: minutes)
+        guard resolved != refreshMinutes else { return }
+        refreshMinutes = resolved
+        defaults.set(resolved, forKey: SettingsKey.refreshMinutes)
+        plan.interval = RefreshInterval.seconds(minutes: resolved)
+        guard !isDemo else { return }
+        // Chaque boucle garde son échéance en cours, ramenée au nouvel intervalle si celui-ci est
+        // plus court ; un backoff 429 n'est jamais raccourci.
+        let now = Date()
+        for (index, account) in accounts.enumerated() {
+            let state = states[account.id]
+            let remaining = max(0, state?.nextAttemptAt?.timeIntervalSince(now) ?? plan.interval)
+            let delay = (state?.isBackingOff(at: now) ?? false) ? remaining : min(remaining, plan.interval)
+            startLoop(for: account, index: index, firstDelay: delay)
+        }
+    }
+
+    /// Interrupteur de notification : la permission n'est demandée qu'à l'activation.
+    func setNotificationsEnabled(_ on: Bool) {
+        notificationError = nil
+        guard on else {
+            notificationsEnabled = false
+            defaults.set(false, forKey: SettingsKey.notifyEnabled)
+            return
+        }
+        guard AlertNotifier.isAvailable else {
+            notificationError = "Notifications indisponibles hors de QuotaBar.app."
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let granted = await notifier.requestPermission()
+            notificationsEnabled = granted
+            defaults.set(granted, forKey: SettingsKey.notifyEnabled)
+            if !granted {
+                notificationError = "Notifications refusées : autorisez QuotaBar dans Réglages Système > Notifications."
+            }
+        }
+    }
+
+    /// Évalue toujours (pour tenir à jour les alertes vues), n'émet que si l'option est active.
+    /// Seule une lecture réussie compte : une erreur laisse l'ancien instantané, déjà évalué.
+    private func evaluateAlerts(account: AccountConfig, state: AccountPollState) {
+        guard !isDemo, state.lastError == nil, let snapshot = state.lastGood else { return }
+        let result = UsageAlerts.evaluate(accountID: account.id.uuidString, accountName: account.name,
+                                          snapshot: snapshot, notified: notified)
+        if result.notified != notified {
+            notified = result.notified
+            if let data = try? JSONEncoder().encode(notified) { defaults.set(data, forKey: SettingsKey.notifiedKeys) }
+        }
+        guard notificationsEnabled else { return }
+        let now = Date()
+        for alert in result.alerts { notifier.deliver(alert, now: now) }
+    }
+
     // MARK: - Lecture
 
     /// Relance toutes les boucles ; `Actualiser` respecte un backoff 429 en cours.
@@ -394,6 +473,7 @@ final class AccountsModel: ObservableObject {
         guard accounts.contains(where: { $0.id == id }) else { return }
         states[id] = state
         writeStatusFile()
+        evaluateAlerts(account: account, state: state)
     }
 
     /// Retient l'échéance et la présence du refresh token, jamais leurs valeurs.
