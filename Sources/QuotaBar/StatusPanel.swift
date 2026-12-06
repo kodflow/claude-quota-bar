@@ -179,6 +179,7 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
 
     func open() {
         model.reloadActive()
+        model.loginItem.refresh()
         updateMaxHeight()
         resizeToContent(force: true)
         // Panneau non activant : il devient clé (survol, menus) sans activer l'app ni prendre le

@@ -1031,3 +1031,124 @@ private func stack(_ heights: [Double]) -> (rows: [ClosedRange<Double>], content
     #expect(outcome == .renewedOnly)
     #expect(LoginCompletion.registersAccount(outcome: outcome, isNew: true))
 }
+
+// MARK: - Réglages (T6)
+
+@Test func refreshIntervalOnlyAcceptsFixedChoices() {
+    #expect(RefreshInterval.allowedMinutes == [1, 2, 5, 10, 15])
+    #expect(RefreshInterval.resolve(stored: nil) == 5)
+    #expect(RefreshInterval.resolve(stored: 0) == 5)
+    #expect(RefreshInterval.resolve(stored: 7) == 5)
+    for minutes in RefreshInterval.allowedMinutes {
+        #expect(RefreshInterval.resolve(stored: minutes) == minutes)
+        #expect(RefreshInterval.seconds(minutes: minutes) == TimeInterval(minutes * 60))
+    }
+    #expect(RefreshInterval.label(minutes: 10) == "10 min")
+}
+
+@Test func chosenIntervalChangesOnlyTheBaseDelay() {
+    var state = AccountPollState()
+    let now = Date(timeIntervalSince1970: 4_000_000)
+    state.recordSuccess(UsageSnapshot(), at: now)
+    for minutes in RefreshInterval.allowedMinutes {
+        let plan = PollPlan(interval: RefreshInterval.seconds(minutes: minutes))
+        #expect(plan.nextDelay(after: state) == TimeInterval(minutes * 60))
+    }
+    // Le backoff 429 garde sa logique, quel que soit l'intervalle de base.
+    state.recordFailure(.rateLimited(retryAfter: nil), at: now)
+    let slow = PollPlan(interval: 15 * 60)
+    let fast = PollPlan(interval: 60)
+    #expect(slow.nextDelay(after: state) == 60)
+    #expect(fast.nextDelay(after: state) == 60)
+    state.recordFailure(.rateLimited(retryAfter: nil), at: now)
+    #expect(fast.nextDelay(after: state) == 120)
+}
+
+private func alertSnapshot(session: Double?, weekly: Double? = nil, reset: Date? = nil) -> UsageSnapshot {
+    UsageSnapshot(
+        session: session.map { QuotaWindow(kind: .session, label: "session", percent: $0, resetsAt: reset) },
+        weekly: weekly.map { QuotaWindow(kind: .weekly, label: "weekly", percent: $0, resetsAt: reset) })
+}
+
+@Test func alertFiresOnceAt80ThenOnceAt95() {
+    let reset = Date(timeIntervalSince1970: 5_000_000)
+    var seen = Set<AlertKey>()
+    func step(_ percent: Double) -> [Int] {
+        let result = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: percent, reset: reset), notified: seen)
+        seen = result.notified
+        return result.alerts.map(\.threshold)
+    }
+    #expect(step(50).isEmpty)
+    #expect(step(79.9).isEmpty)
+    #expect(step(80) == [80])
+    #expect(step(85).isEmpty)
+    #expect(step(94).isEmpty)
+    #expect(step(95) == [95])
+    #expect(step(99).isEmpty)
+    #expect(step(120).isEmpty)
+}
+
+@Test func jumpingPastBothThresholdsSendsOneAlert() {
+    let reset = Date(timeIntervalSince1970: 5_000_000)
+    let first = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 96, reset: reset), notified: [])
+    #expect(first.alerts.map(\.threshold) == [95])
+    // Le 80 % est tenu pour vu : il ne part pas après coup.
+    let second = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 97, reset: reset), notified: first.notified)
+    #expect(second.alerts.isEmpty)
+}
+
+@Test func alertRearmsWhenTheWindowResets() {
+    let reset1 = Date(timeIntervalSince1970: 5_000_000)
+    let reset2 = reset1.addingTimeInterval(5 * 3600)
+    let a = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 85, reset: reset1), notified: [])
+    #expect(a.alerts.count == 1)
+    // Nouveau reset, consommation retombée puis remontée : une nouvelle alerte part.
+    let low = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 10, reset: reset2), notified: a.notified)
+    #expect(low.alerts.isEmpty)
+    #expect(low.notified.filter { $0.reset == Int((reset1.timeIntervalSince1970 / 60).rounded()) }.isEmpty)
+    let b = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 82, reset: reset2), notified: low.notified)
+    #expect(b.alerts.map(\.threshold) == [80])
+}
+
+@Test func alertIgnoresResetJitterWithinTheSameMinute() {
+    let reset = Date(timeIntervalSince1970: 5_000_000)
+    let a = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 85, reset: reset), notified: [])
+    let b = UsageAlerts.evaluate(accountID: "a", accountName: "Pro",
+                                 snapshot: alertSnapshot(session: 86, reset: reset.addingTimeInterval(0.4)), notified: a.notified)
+    #expect(b.alerts.isEmpty)
+}
+
+@Test func alertsAreIndependentPerAccountAndWindow() {
+    let reset = Date(timeIntervalSince1970: 5_000_000)
+    let a = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 90, weekly: 81, reset: reset), notified: [])
+    #expect(Set(a.alerts.map(\.windowLabel)) == ["session", "weekly"])
+    let other = UsageAlerts.evaluate(accountID: "b", accountName: "Perso", snapshot: alertSnapshot(session: 90, reset: reset), notified: a.notified)
+    #expect(other.alerts.count == 1)
+    #expect(other.alerts.first?.accountName == "Perso")
+}
+
+@Test func alertWithoutResetFiresOnlyOncePerThreshold() {
+    let a = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 85), notified: [])
+    #expect(a.alerts.count == 1)
+    let b = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 88), notified: a.notified)
+    #expect(b.alerts.isEmpty)
+}
+
+@Test func alertKeysSurviveAJSONRoundTripAndTextIsFrench() throws {
+    let reset = Date(timeIntervalSince1970: 5_000_000)
+    let result = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 83.4, reset: reset), notified: [])
+    let decoded = try JSONDecoder().decode(Set<AlertKey>.self, from: JSONEncoder().encode(result.notified))
+    #expect(decoded == result.notified)
+    let alert = try #require(result.alerts.first)
+    #expect(alert.title == "Pro : session à 80 %")
+    #expect(alert.body(now: reset.addingTimeInterval(-3600)) == "La fenêtre « session » a atteint 83 % du quota. Reset dans 1 h.")
+}
+
+@Test func alertKeepsLastKnownResetWhenItIsMissingOnce() {
+    let reset = Date(timeIntervalSince1970: 5_000_000)
+    let a = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 85, reset: reset), notified: [])
+    let missing = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 86), notified: a.notified)
+    #expect(missing.alerts.isEmpty)
+    let back = UsageAlerts.evaluate(accountID: "a", accountName: "Pro", snapshot: alertSnapshot(session: 87, reset: reset), notified: missing.notified)
+    #expect(back.alerts.isEmpty)
+}

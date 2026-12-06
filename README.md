@@ -116,5 +116,19 @@ make app && open QuotaBar.app
 - `QUOTABAR_DEMO_ACCOUNTS=n` (1 à 10, ou `QUOTABAR_DEMO=1` pour 5) charge des comptes fictifs,
   sans appel ni écriture ; `QUOTABAR_FORCE_HOVER=<slug>` ouvre d'office la ligne de ce compte.
 
-Pas encore fait : notifications 80/95 %, lancement au démarrage, réglage de
-l'intervalle (T6).
+## Réglages
+
+Engrenage du popover > « Réglages… » : une petite section repliable s'affiche au-dessus du pied.
+
+- **Lancer au démarrage** : interrupteur branché sur `SMAppService.mainApp`. L'état est relu
+  du service à chaque affichage (jamais un booléen stocké). Si `register()` échoue, l'erreur
+  s'affiche dans la section. Si macOS demande l'approbation (`requiresApproval`), une phrase
+  l'explique et un bouton ouvre Réglages Système > Ouverture.
+- **Rafraîchissement** : 1, 2, 5 (défaut), 10 ou 15 min, gardé dans `UserDefaults` et appliqué
+  tout de suite aux boucles de lecture. Seul l'intervalle de base change ; le backoff 429 et
+  le renouvellement délégué gardent leur logique.
+- **Notifier à 80 % et 95 %** : désactivé par défaut. Notification macOS locale (aucun
+  réseau, aucun courriel), une seule fois par fenêtre et par reset ; si les deux seuils sont
+  franchis d'un coup, seul le plus haut part. La permission n'est demandée qu'à l'activation.
+  Le calcul est pur (`UsageAlerts` dans `QuotaCore`, testé) ; les alertes déjà vues sont
+  gardées entre deux lancements. Les notifications exigent `QuotaBar.app` (pas `swift run`).
