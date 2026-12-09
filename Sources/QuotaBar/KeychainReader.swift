@@ -36,9 +36,32 @@ actor KeychainReader {
         newestService(services: [service])?.date
     }
 
-    /// Identifiants de l'emplacement privé d'un compte (jamais d'un emplacement de session).
+    /// Identifiants de l'emplacement privé d'un compte (jamais d'un emplacement de session). Si
+    /// le trousseau refuse l'écriture, Claude Code range le login dans
+    /// `<CLAUDE_CONFIG_DIR>/.credentials.json` : ce fichier de l'emplacement privé sert de repli.
     func readPrivate(slotDir: String, allowUI: Bool = false) -> Result<OAuthCredentials, AccountError> {
-        readService(PrivateSlot.service(forDir: slotDir), allowUI: allowUI)
+        let keychain = readService(PrivateSlot.service(forDir: slotDir), allowUI: allowUI)
+        if case .failure(.credentialsNotFound) = keychain,
+           let data = try? Data(contentsOf: privateCredentialsFile(slotDir)) {
+            return decode(data)
+        }
+        return keychain
+    }
+
+    /// Date de la dernière écriture d'un login dans l'emplacement privé : entrée trousseau ou
+    /// fichier de repli, la plus récente.
+    func privateModificationDate(slotDir: String) -> Date? {
+        let keychain = modificationDate(service: PrivateSlot.service(forDir: slotDir))
+        let attributes = try? FileManager.default.attributesOfItem(atPath: privateCredentialsFile(slotDir).path)
+        let file = attributes?[.modificationDate] as? Date
+        switch (keychain, file) {
+        case let (k?, f?): return max(k, f)
+        default: return keychain ?? file
+        }
+    }
+
+    private func privateCredentialsFile(_ slotDir: String) -> URL {
+        URL(fileURLWithPath: slotDir).appendingPathComponent(".credentials.json")
     }
 
     /// Lecture d'une entrée précise : `security`, puis Security.framework, silencieux sauf geste.

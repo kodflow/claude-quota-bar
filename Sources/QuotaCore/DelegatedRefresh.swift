@@ -185,6 +185,10 @@ public enum LoginOutcome: Sendable, Equatable {
     /// c'est un login ou un simple renouvellement.
     case updated
 
+    /// Seul un vrai login peut être annoncé « connecté » : un renouvellement au démarrage de
+    /// `claude` ou une entrée de départ illisible ne le prouvent pas.
+    public var provesLogin: Bool { self == .loggedIn }
+
     /// `before` : l'entrée au lancement du login ; `after` : l'entrée relue après changement.
     /// Un refresh token présent et un jeton encore valide au départ : un changement est un
     /// renouvellement fait au démarrage de `claude`, pas un login. Jeton expiré avec refresh

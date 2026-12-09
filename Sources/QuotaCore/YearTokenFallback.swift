@@ -22,6 +22,8 @@ public enum YearToken {
 /// `utilization` est une fraction (0.02 = 2 %), `reset` un instant en secondes depuis l'epoch.
 public enum RateLimitHeaderDecoder {
     public static let prefix = "anthropic-ratelimit-unified-"
+    /// Plafond d'un pourcentage accepté (10 000 fois le quota) : au-delà, l'en-tête est ignoré.
+    public static let maximumPercent: Double = 1_000_000
 
     /// Instantané 5 h + semaine, nil si aucune des deux fenêtres n'est présente. Les noms
     /// d'en-têtes sont comparés sans casse.
@@ -38,6 +40,9 @@ public enum RateLimitHeaderDecoder {
         guard let raw = headers[prefix + key + "-utilization"], let fraction = Double(raw), fraction.isFinite else { return nil }
         let reset = headers[prefix + key + "-reset"].flatMap(Double.init).map { Date(timeIntervalSince1970: $0) }
         let percent = (fraction * 100 * 100).rounded() / 100
+        // Une valeur que l'interface ne peut pas convertir en entier est rejetée ; un dépassement
+        // de 100 % reste valide.
+        guard percent.isFinite, percent >= 0, percent <= maximumPercent else { return nil }
         return QuotaWindow(kind: kind, label: label, percent: percent, resetsAt: reset)
     }
 
@@ -123,5 +128,11 @@ public struct FallbackThrottle: Sendable, Equatable {
 
     public mutating func record(_ id: UUID, at now: Date) {
         lastProbeAt[id] = now
+    }
+
+    /// Nouveau jeton rangé pour ce compte : il peut être essayé tout de suite. Les autres comptes
+    /// gardent leur cadence.
+    public mutating func reset(_ id: UUID) {
+        lastProbeAt[id] = nil
     }
 }

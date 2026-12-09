@@ -7,7 +7,8 @@ import Security
 /// (`io.github.kodflow.claude-quota-bar.token`, compte = e-mail). C'est la seule écriture de l'app
 /// dans le trousseau : elle ne touche jamais une entrée de Claude Code.
 ///
-/// Remplacer = supprimer l'élément de l'app pour cet e-mail, puis l'ajouter. L'ACL de l'élément
+/// Remplacer = supprimer l'élément de l'app pour cet e-mail, puis l'ajouter ; si l'ajout échoue,
+/// l'ancien jeton est remis. L'ACL de l'élément
 /// autorise l'app et `/usr/bin/security`, par lequel il est relu sans invite (comme un élément
 /// créé à la main avec `security add-generic-password`).
 enum YearTokenStore {
@@ -35,15 +36,35 @@ enum YearTokenStore {
             kSecAttrService as String: YearToken.keychainService,
             kSecAttrAccount as String: email,
         ]
+        // L'ancien jeton est gardé en mémoire : si l'ajout échoue, il est remis, et le filet qui
+        // marchait reste en place.
+        let previous = currentValue(base)
         let deleted = SecItemDelete(base as CFDictionary)
         guard deleted == errSecSuccess || deleted == errSecItemNotFound else { throw StoreError.keychain(deleted) }
 
+        let status = add(Data(token.utf8), base: base)
+        guard status == errSecSuccess else {
+            if let previous { _ = add(previous, base: base) }
+            throw StoreError.keychain(status)
+        }
+    }
+
+    private static func add(_ value: Data, base: [String: Any]) -> OSStatus {
         var attributes = base
-        attributes[kSecValueData as String] = Data(token.utf8)
+        attributes[kSecValueData as String] = value
         attributes[kSecAttrLabel as String] = YearToken.keychainService
         if let access = makeAccess() { attributes[kSecAttrAccess as String] = access }
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else { throw StoreError.keychain(status) }
+        return SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    /// Valeur actuelle de l'élément de l'app, nil s'il n'existe pas. Jamais journalisée.
+    private static func currentValue(_ base: [String: Any]) -> Data? {
+        var query = base
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
     }
 
     /// ACL : l'app elle-même et `/usr/bin/security`.

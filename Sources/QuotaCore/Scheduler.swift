@@ -133,12 +133,15 @@ public struct AccountPollState: Sendable, Equatable {
         consecutiveRateLimits = 0
     }
 
+    /// Succès sans liaison : l'ancienne liaison est effacée, l'instantané n'est jamais affiché.
     public mutating func recordSuccess(_ snapshot: UsageSnapshot, at now: Date) {
         lastGood = snapshot
         lastGoodAt = now
         lastAttemptAt = now
         lastError = nil
         consecutiveRateLimits = 0
+        snapshotEmail = nil
+        snapshotSource = nil
     }
 
     /// Succès lié à l'identité qui l'a produit.

@@ -54,6 +54,15 @@ public enum PrivateSlot {
         return environment
     }
 
+    /// Dossiers de `slots/` qui n'appartiennent plus à aucun compte : déconnexion privée restée
+    /// en attente (`claude` absent, échec), à refaire au lancement. Seuls les noms d'uuid comptent.
+    public static func orphans(slotNames: [String], accountIDs: [UUID]) -> [String] {
+        let owned = Set(accountIDs.map { $0.uuidString.lowercased() })
+        return slotNames
+            .filter { UUID(uuidString: $0) != nil && $0 == $0.lowercased() && !owned.contains($0) }
+            .sorted()
+    }
+
     /// `claude auth login --claudeai --email <e-mail>` : le navigateur, déjà connecté, n'a plus
     /// qu'à autoriser.
     public static func loginArguments(email: String) -> [String] {

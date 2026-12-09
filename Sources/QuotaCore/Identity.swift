@@ -100,37 +100,59 @@ public enum IdentityCheck {
         EmailIdentity.same(expected, profile.email) ? .verified(profile) : .refused(actual: profile.email)
     }
 
-    /// Message affiché après un refus.
-    public static func refusalMessage(expected: String, actual: String) -> String {
-        "Refusé : le navigateur a connecté \(actual) au lieu de \(expected). L'emplacement privé a été vidé ; "
-            + "changez de compte dans le navigateur puis réessayez."
+    /// Message affiché après un refus. `cleared` : `claude auth logout` a confirmé la
+    /// déconnexion ; sinon le refus tient, mais le nettoyage reste à refaire.
+    public static func refusalMessage(expected: String, actual: String, cleared: Bool) -> String {
+        let head = "Refusé : le navigateur a connecté \(actual) au lieu de \(expected). "
+        if cleared {
+            return head + "L'emplacement privé a été vidé ; changez de compte dans le navigateur puis réessayez."
+        }
+        return head + "La déconnexion de l'emplacement privé n'a pas été confirmée : rien n'est utilisé, "
+            + "elle sera refaite au prochain essai ou au prochain lancement."
     }
 }
 
 /// Cache des profils par entrée trousseau : `{service, date de modification}`. Une entrée qui ne
 /// change pas n'est pas réinterrogée ; une rotation (nouvelle date) invalide le profil.
 public struct ProfileCache: Sendable {
+    /// `version` désigne l'identifiant qui a produit le profil : la date de modification de
+    /// l'entrée (emplacements de session, P4), ou l'empreinte du jeton qui a servi à la requête
+    /// (emplacement privé), pour qu'un profil ne soit jamais rangé sous un autre jeton.
     public struct Key: Hashable, Sendable {
         public var service: String
-        public var modifiedAt: Date
+        public var version: String
+
+        public init(service: String, version: String) {
+            self.service = service
+            self.version = version
+        }
 
         public init(service: String, modifiedAt: Date) {
-            self.service = service
-            self.modifiedAt = modifiedAt
+            self.init(service: service, version: "mdat:\(modifiedAt.timeIntervalSince1970)")
+        }
+
+        /// Clé liée au jeton lui-même, par une empreinte qui ne permet pas de le retrouver.
+        public init(service: String, token: String) {
+            self.init(service: service, version: "tok:" + ProfileCache.fingerprint(token: token))
         }
     }
 
-    private var entries: [String: (modifiedAt: Date, profile: OAuthProfile)] = [:]
+    /// 16 premiers hex de sha256(jeton) : distingue deux jetons sans rien révéler de l'un.
+    public static func fingerprint(token: String) -> String {
+        String(SHA256.hex(Array(token.utf8)).prefix(16))
+    }
+
+    private var entries: [String: (version: String, profile: OAuthProfile)] = [:]
 
     public init() {}
 
     public func profile(for key: Key) -> OAuthProfile? {
-        guard let entry = entries[key.service], entry.modifiedAt == key.modifiedAt else { return nil }
+        guard let entry = entries[key.service], entry.version == key.version else { return nil }
         return entry.profile
     }
 
     public mutating func store(_ profile: OAuthProfile, for key: Key) {
-        entries[key.service] = (key.modifiedAt, profile)
+        entries[key.service] = (key.version, profile)
     }
 
     public mutating func invalidate(service: String) {

@@ -19,11 +19,33 @@ struct DelegatedRefresher: Sendable {
         case notPrivate
     }
 
-    /// Fin du processus : sortie normale, ou délai dépassé (SIGTERM envoyé, puis l'app a cessé
-    /// d'attendre ; le processus finit seul et reste récolté en arrière-plan).
+    /// Fin du processus.
     enum Exit: Equatable {
         case exited(Int32)
+        /// SIGTERM envoyé, le processus est sorti pendant la grâce.
         case timedOut
+        /// SIGTERM envoyé, grâce écoulée : l'app cesse d'attendre au premier plan, mais le
+        /// processus vit encore. L'appelant garde le sérialiseur jusqu'à `waitForExit(pid)`.
+        case abandoned(pid_t)
+        /// Rien n'a été lancé : la garde (veille, compte retiré) a refusé au moment du lancement.
+        case skipped
+
+        var label: String {
+            switch self {
+            case .exited(let code): return "exited(\(code))"
+            case .timedOut: return "timedOut"
+            case .abandoned: return "abandoned"
+            case .skipped: return "skipped"
+            }
+        }
+    }
+
+    /// Attend la fin d'un processus abandonné (sans signal de plus) et le récolte.
+    static func waitForExit(_ pid: pid_t) async {
+        await Task.detached {
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+        }.value
     }
 
     let timeout: RefreshTimeoutPolicy
@@ -42,17 +64,19 @@ struct DelegatedRefresher: Sendable {
             .appendingPathComponent("probe", isDirectory: true)
     }
 
-    /// `claude -p "/usage"` dans l'emplacement privé.
-    func refresh(slotDir: String) async -> Result<Exit, Failure> {
-        await run(slotDir: slotDir, arguments: PrivateSlot.refreshArguments)
+    /// `claude -p "/usage"` dans l'emplacement privé. `shouldLaunch` est réévalué juste avant le
+    /// lancement, après la résolution du shell (qui peut durer pendant une veille).
+    func refresh(slotDir: String, shouldLaunch: @escaping @Sendable () async -> Bool) async -> Result<Exit, Failure> {
+        await run(slotDir: slotDir, arguments: PrivateSlot.refreshArguments, shouldLaunch: shouldLaunch)
     }
 
     /// `claude auth logout` dans l'emplacement privé.
     func logout(slotDir: String) async -> Result<Exit, Failure> {
-        await run(slotDir: slotDir, arguments: PrivateSlot.logoutArguments)
+        await run(slotDir: slotDir, arguments: PrivateSlot.logoutArguments, shouldLaunch: { true })
     }
 
-    private func run(slotDir: String, arguments: [String]) async -> Result<Exit, Failure> {
+    private func run(slotDir: String, arguments: [String],
+                     shouldLaunch: @escaping @Sendable () async -> Bool) async -> Result<Exit, Failure> {
         guard PrivateSlot.isPrivate(slotDir, appSupport: appSupport) else { return .failure(.notPrivate) }
         let shell: LoginShell
         do {
@@ -60,6 +84,7 @@ struct DelegatedRefresher: Sendable {
         } catch {
             return .failure(.claudeNotFound(error.localizedDescription))
         }
+        guard await shouldLaunch() else { return .success(.skipped) }
         try? FileManager.default.createDirectory(at: probeDir, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
         try? FileManager.default.createDirectory(atPath: slotDir, withIntermediateDirectories: true,
@@ -116,14 +141,9 @@ struct DelegatedRefresher: Sendable {
                 kill(-pid, SIGTERM)
                 terminateSentAt = clock.now() - start
             case .abandon:
-                // Jamais SIGKILL : le processus finit seul ; un fil le récolte pour ne pas
-                // laisser de zombie.
-                let child = pid
-                Thread.detachNewThread {
-                    var status: Int32 = 0
-                    _ = waitpid(child, &status, 0)
-                }
-                return .success(.timedOut)
+                // Jamais SIGKILL : le processus finit seul ; l'appelant attend sa fin
+                // (`waitForExit`) avant de rendre le sérialiseur.
+                return .success(.abandoned(pid))
             }
         }
     }

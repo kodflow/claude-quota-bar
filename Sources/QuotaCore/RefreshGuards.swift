@@ -248,10 +248,25 @@ public enum ConnectionRule {
         }
     }
 
-    /// Le filet d'un an prend le relais quand l'emplacement privé ne donne rien.
-    public static func usesFallback(_ state: ConnectionState) -> Bool {
-        state != .connected
+    /// Le filet d'un an prend le relais quand la lecture privée n'a rien donné : connexion
+    /// absente ou morte, ou réponse en échec (403, 5xx, réseau…). Un 429 garde le dernier
+    /// instantané complet plutôt que de le remplacer par la version réduite.
+    public static func usesFallback(_ state: ConnectionState, privateUsage: PrivateUsageOutcome) -> Bool {
+        guard state == .connected else { return true }
+        switch privateUsage {
+        case .success, .rateLimited: return false
+        case .failed, .notAttempted: return true
+        }
     }
+}
+
+/// Issue de la lecture d'usage privée pendant un tour.
+public enum PrivateUsageOutcome: Sendable, Equatable {
+    case success
+    case rateLimited
+    case failed
+    /// Aucune requête faite (pas de jeton utilisable).
+    case notAttempted
 }
 
 /// Liaison d'un instantané à l'identité qui l'a produit : affiché, écrit dans `status.json` ou

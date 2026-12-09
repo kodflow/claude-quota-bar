@@ -57,9 +57,15 @@ private let accountID = UUID(uuidString: "0F3C2B8A-1D2E-4F50-9A6B-7C8D9E0F1A2B")
 @Test func emailMismatchIsRefused() {
     let other = OAuthProfile(email: "other@example.com", uuid: "u-2")
     #expect(IdentityCheck.verify(expected: "user@example.com", profile: other) == .refused(actual: "other@example.com"))
-    let message = IdentityCheck.refusalMessage(expected: "user@example.com", actual: "other@example.com")
+    let message = IdentityCheck.refusalMessage(expected: "user@example.com", actual: "other@example.com", cleared: true)
     #expect(message.hasPrefix("Refusé"))
     #expect(message.contains("other@example.com"))
+    #expect(message.contains("a été vidé"))
+    // Déconnexion non confirmée : le message ne prétend pas que l'emplacement est vide.
+    let pending = IdentityCheck.refusalMessage(expected: "user@example.com", actual: "other@example.com", cleared: false)
+    #expect(pending.hasPrefix("Refusé"))
+    #expect(!pending.contains("a été vidé"))
+    #expect(pending.contains("pas été confirmée"))
 }
 
 @Test func emailMatchIgnoresCaseAndSpaces() {
@@ -219,6 +225,10 @@ actor OverlapProbe {
     #expect(weeklyOnly?.session == nil)
     #expect(weeklyOnly?.weekly?.percent == 100)
     #expect(weeklyOnly?.weekly?.resetsAt == nil)
+    // Valeur finie mais qui déborde une fois mise à l'échelle : rejetée, pas de piège en Int.
+    #expect(RateLimitHeaderDecoder.decode(headers: ["anthropic-ratelimit-unified-5h-utilization": "1e308"]) == nil)
+    #expect(RateLimitHeaderDecoder.decode(headers: ["anthropic-ratelimit-unified-5h-utilization": "-0.5"]) == nil)
+    #expect(RateLimitHeaderDecoder.decode(headers: ["anthropic-ratelimit-unified-5h-utilization": "1.5"])?.session?.percent == 150)
 }
 
 struct ProbeTransport: HTTPTransport {
@@ -266,6 +276,12 @@ struct ProbeTransport: HTTPTransport {
     #expect(!throttle.canProbe(accountID, now: now.addingTimeInterval(14 * 60)))
     #expect(throttle.canProbe(accountID, now: now.addingTimeInterval(15 * 60)))
     #expect(throttle.canProbe(UUID(), now: now))
+    // Un jeton rangé pour B ne remet pas à zéro la cadence de A.
+    let other = UUID()
+    throttle.record(other, at: now)
+    throttle.reset(other)
+    #expect(throttle.canProbe(other, now: now.addingTimeInterval(60)))
+    #expect(!throttle.canProbe(accountID, now: now.addingTimeInterval(60)))
 }
 
 @Test func yearTokenSanitize() {
@@ -287,6 +303,32 @@ struct ProbeTransport: HTTPTransport {
     #expect(cache.profile(for: ProfileCache.Key(service: "other", modifiedAt: Date(timeIntervalSince1970: 1))) == nil)
     cache.invalidate(service: "svc")
     #expect(cache.profile(for: first) == nil)
+}
+
+@Test func privateProfileCacheIsKeyedToTheBearer() {
+    var cache = ProfileCache()
+    let b = OAuthProfile(email: "other@example.com", uuid: "u-2")
+    cache.store(b, for: ProfileCache.Key(service: "svc", token: "token-b"))
+    // Le jeton a changé (nouveau login) : le profil de B n'est jamais servi pour A.
+    #expect(cache.profile(for: ProfileCache.Key(service: "svc", token: "token-a")) == nil)
+    #expect(cache.profile(for: ProfileCache.Key(service: "svc", token: "token-b")) == b)
+    let print = ProfileCache.fingerprint(token: "token-b")
+    #expect(print.count == 16)
+    #expect(!print.contains("token"))
+}
+
+@Test func orphanSlotsAreThoseWithoutAnAccount() {
+    let kept = accountID
+    let names = [kept.uuidString.lowercased(), "9a1b2c3d-0000-4000-8000-000000000001", "probe", ".DS_Store"]
+    #expect(PrivateSlot.orphans(slotNames: names, accountIDs: [kept]) == ["9a1b2c3d-0000-4000-8000-000000000001"])
+    #expect(PrivateSlot.orphans(slotNames: [], accountIDs: [kept]).isEmpty)
+}
+
+@Test func onlyARealLoginIsAnnouncedAsConnected() {
+    #expect(LoginOutcome.loggedIn.provesLogin)
+    #expect(!LoginOutcome.renewedOnly.provesLogin)
+    #expect(!LoginOutcome.updated.provesLogin)
+    #expect(!LoginOutcome.pending.provesLogin)
 }
 
 @Test func activeMismatchIsSpelledOut() {
@@ -327,7 +369,7 @@ struct ProbeTransport: HTTPTransport {
     #expect(state == .reconnectRequired)
     #expect(state.buttonTitle == "Reconnecter")
     #expect(state.message == "Reconnexion requise")
-    #expect(ConnectionRule.usesFallback(state))
+    #expect(ConnectionRule.usesFallback(state, privateUsage: .notAttempted))
 }
 
 @Test func unauthorizedOrNoRefreshTokenMeansReconnectRequired() {
@@ -337,7 +379,17 @@ struct ProbeTransport: HTTPTransport {
     let dead = CredentialFacts(hasRefreshToken: false, expiresAt: nil)
     #expect(ConnectionRule.state(email: "user@example.com", read: .credentials(dead)) == .reconnectRequired)
     #expect(ConnectionRule.state(email: "user@example.com", read: .unreadable, previous: .connected) == .connected)
-    #expect(!ConnectionRule.usesFallback(.connected))
+    #expect(!ConnectionRule.usesFallback(.connected, privateUsage: .success))
+}
+
+@Test func fallbackFollowsThePrivateUsageResult() {
+    // Connecté mais l'usage privé échoue (403, 5xx) : le filet prend le relais.
+    #expect(ConnectionRule.usesFallback(.connected, privateUsage: .failed))
+    #expect(ConnectionRule.usesFallback(.connected, privateUsage: .notAttempted))
+    // 429 : le dernier instantané complet reste, pas de requête de plus.
+    #expect(!ConnectionRule.usesFallback(.connected, privateUsage: .rateLimited))
+    #expect(ConnectionRule.usesFallback(.needsConnect, privateUsage: .success))
+    #expect(ConnectionRule.usesFallback(.refused(actual: "other@example.com"), privateUsage: .success))
 }
 
 @Test func missingSlotOrEmailMeansConnect() {
@@ -362,6 +414,14 @@ struct ProbeTransport: HTTPTransport {
     var legacy = AccountPollState()
     legacy.recordSuccess(snapshot, at: Date())
     #expect(legacy.boundSnapshot(accountEmail: "user@example.com") == nil)
+    // Un succès non lié après un succès lié efface l'ancienne liaison.
+    var rebound = AccountPollState()
+    rebound.recordSuccess(snapshot, at: Date(), boundTo: "user@example.com", source: .privateSlot)
+    let other = UsageSnapshot(weekly: QuotaWindow(kind: .weekly, label: "weekly", percent: 90, resetsAt: nil))
+    rebound.recordSuccess(other, at: Date())
+    #expect(rebound.snapshotEmail == nil)
+    #expect(rebound.snapshotSource == nil)
+    #expect(rebound.boundSnapshot(accountEmail: "user@example.com") == nil)
 }
 
 @Test func loginExpiryWarnsSevenDaysBefore() {
