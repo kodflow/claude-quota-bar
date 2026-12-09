@@ -118,6 +118,16 @@ public struct AccountPollState: Sendable, Equatable {
     /// Faux quand la dernière lecture du trousseau a échoué : les faits ci-dessus sont en cache.
     public var credentialsReadable: Bool = false
     public var refresh = RefreshState()
+    /// État de la connexion privée (bouton « Connecter » / « Reconnecter »).
+    public var connection: ConnectionState = .needsConnect
+    /// E-mail vérifié de l'identité qui a produit `lastGood` (nil : instantané non lié).
+    public var snapshotEmail: String?
+    /// Origine de `lastGood` : emplacement privé (usage complet) ou jeton d'un an (5 h + semaine).
+    public var snapshotSource: SnapshotSource?
+    /// Dernier e-mail vérifié par le profil de l'emplacement privé.
+    public var verifiedEmail: String?
+    /// Fin de la connexion privée (`refreshTokenExpiresAt` de l'emplacement).
+    public var loginExpiresAt: Date?
 
     public init() {
         consecutiveRateLimits = 0
@@ -129,6 +139,27 @@ public struct AccountPollState: Sendable, Equatable {
         lastAttemptAt = now
         lastError = nil
         consecutiveRateLimits = 0
+    }
+
+    /// Succès lié à l'identité qui l'a produit.
+    public mutating func recordSuccess(_ snapshot: UsageSnapshot, at now: Date, boundTo email: String, source: SnapshotSource) {
+        recordSuccess(snapshot, at: now)
+        snapshotEmail = email
+        snapshotSource = source
+    }
+
+    /// Instantané affichable pour ce compte : seulement s'il est lié à son e-mail.
+    public func boundSnapshot(accountEmail: String?) -> UsageSnapshot? {
+        guard SnapshotBinding.isBound(snapshotEmail: snapshotEmail, accountEmail: accountEmail) else { return nil }
+        return lastGood
+    }
+
+    /// Oublie l'instantané (identité changée ou refusée).
+    public mutating func dropSnapshot() {
+        lastGood = nil
+        lastGoodAt = nil
+        snapshotEmail = nil
+        snapshotSource = nil
     }
 
     /// Une erreur ne touche jamais au dernier bon instantané.

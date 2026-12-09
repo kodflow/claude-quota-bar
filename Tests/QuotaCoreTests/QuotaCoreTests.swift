@@ -385,7 +385,7 @@ struct FakeTransport: HTTPTransport {
     #expect(accounts[0].id.uuidString == "8CC62BE1-ABE1-4EE5-A53F-44D083C3CE83")
 
     let dup = """
-    {"version": 2, "accounts": [
+    {"version": 3, "accounts": [
       {"name": "A", "slug": "a", "dir": "/a", "storage": "secureStorageDir"},
       {"name": "A", "slug": "a", "dir": "/b", "storage": "secureStorageDir"}
     ]}

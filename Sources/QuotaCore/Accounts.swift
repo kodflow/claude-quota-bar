@@ -9,20 +9,36 @@ public enum StorageRule: String, Sendable, Codable, Equatable, Hashable {
     case configDir
 }
 
-/// Un compte suivi : un nom, un slug, un dossier et la règle de nommage trousseau.
+/// Un compte suivi : un e-mail, un nom, un slug, le dossier de session et sa règle de nommage
+/// trousseau. L'usage se lit dans l'emplacement privé de l'app (`PrivateSlot`), jamais dans le
+/// dossier de session ; celui-ci ne sert qu'à la bascule et au contrôle du compte actif.
 public struct AccountConfig: Sendable, Equatable, Codable, Identifiable, Hashable {
     public var id: UUID
     public var name: String
     public var slug: String
     public var dir: String
     public var storage: StorageRule
+    /// E-mail du compte Claude, vérifié par le profil après chaque login privé.
+    public var email: String?
 
-    public init(id: UUID = UUID(), name: String, slug: String, dir: String, storage: StorageRule) {
+    public init(id: UUID = UUID(), name: String, slug: String, dir: String, storage: StorageRule, email: String? = nil) {
         self.id = id
         self.name = name
         self.slug = slug
         self.dir = dir
         self.storage = storage
+        self.email = email
+    }
+
+    /// Libellé affiché : l'e-mail, sinon le nom.
+    public var label: String {
+        if let email, !email.isEmpty { return email }
+        return name
+    }
+
+    /// Dossier de l'emplacement privé de ce compte.
+    public func privateSlotDir(appSupport: String) -> String {
+        PrivateSlot.dir(for: id, appSupport: appSupport)
     }
 
     /// Services trousseau candidats, dans l'ordre de préférence.
@@ -52,7 +68,7 @@ public struct AccountConfig: Sendable, Equatable, Codable, Identifiable, Hashabl
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, slug, dir, storage
+        case id, name, slug, dir, storage, email
         // Forme v1 (prototype) : { id, label, configDir }.
         case label, configDir
     }
@@ -68,6 +84,16 @@ public struct AccountConfig: Sendable, Equatable, Codable, Identifiable, Hashabl
         self.name = name
         slug = try c.decodeIfPresent(String.self, forKey: .slug) ?? Slug.make(name)
         storage = try c.decodeIfPresent(StorageRule.self, forKey: .storage) ?? .configDir
+        // Migration (v2 → v3) : un nom qui est une adresse devient l'e-mail du compte. Le compte
+        // démarre sans emplacement privé, donc en « Connecter ».
+        let stored = try c.decodeIfPresent(String.self, forKey: .email)
+        if let stored, !stored.isEmpty {
+            email = stored
+        } else if EmailIdentity.isPlausible(name) {
+            email = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            email = nil
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -77,6 +103,7 @@ public struct AccountConfig: Sendable, Equatable, Codable, Identifiable, Hashabl
         try c.encode(slug, forKey: .slug)
         try c.encode(dir, forKey: .dir)
         try c.encode(storage, forKey: .storage)
+        try c.encodeIfPresent(email, forKey: .email)
     }
 }
 
@@ -115,7 +142,7 @@ public enum Slug {
 
 /// Persistance de la liste des comptes (`accounts.json`), écriture atomique.
 public struct AccountStore: Sendable {
-    public static let currentVersion = 2
+    public static let currentVersion = 3
     public let fileURL: URL
 
     public init(fileURL: URL) {
