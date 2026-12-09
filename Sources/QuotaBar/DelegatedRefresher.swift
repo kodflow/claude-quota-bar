@@ -3,37 +3,57 @@ import Darwin
 import Foundation
 import QuotaCore
 
-/// Lance `claude -p "/usage"` sur un compte pour que Claude Code renouvelle lui-même son jeton.
+/// Lance `claude` dans l'emplacement PRIVÉ d'un compte : renouvellement délégué
+/// (`claude -p "/usage"`) ou `claude auth logout` après un refus d'identité.
 ///
-/// L'app n'appelle jamais l'endpoint OAuth et n'écrit jamais dans le trousseau : le refresh
-/// tourne avec rotation, et un refresh fait hors de Claude Code ferait perdre le login.
-/// `/usage` est local, sans inférence : aucun quota consommé. Entrée, sortie et erreur vont à
+/// L'app n'appelle jamais l'endpoint OAuth et n'écrit jamais dans le trousseau de Claude Code :
+/// `claude` renouvelle lui-même sous ses propres verrous. Le délai se mesure sur une horloge
+/// monotone qui ne compte pas la veille ; à son terme, SIGTERM au groupe, jamais SIGKILL (un
+/// `claude` tué en pleine rotation perdrait le refresh token). Entrée, sortie et erreur vont à
 /// `/dev/null` : rien de ce que `claude` affiche n'est lu ni journalisé.
 struct DelegatedRefresher: Sendable {
     enum Failure: Error, Equatable {
         case claudeNotFound(String)
         case spawn(Int32)
+        /// Le dossier n'est pas un emplacement privé de l'app : refusé, rien n'est lancé.
+        case notPrivate
     }
 
-    /// Fin du processus : sortie normale ou délai dépassé (groupe tué).
+    /// Fin du processus : sortie normale, ou délai dépassé (SIGTERM envoyé, puis l'app a cessé
+    /// d'attendre ; le processus finit seul et reste récolté en arrière-plan).
     enum Exit: Equatable {
         case exited(Int32)
         case timedOut
     }
 
-    let policy: RefreshPolicy
+    let timeout: RefreshTimeoutPolicy
     /// Dossier vide propre à l'app, cwd du processus.
     let probeDir: URL
+    let appSupport: String
 
-    static var defaultProbeDir: URL {
+    static var appSupportPath: String {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("QuotaBar", isDirectory: true).appendingPathComponent("probe", isDirectory: true)
+        return base.path
     }
 
-    /// Lance la commande et attend sa fin, `policy.timeout` au plus. Le succès se juge ensuite
-    /// sur `expiresAt` relu dans le trousseau, pas sur le code de sortie.
-    func run(account: AccountConfig) async -> Result<Exit, Failure> {
+    static var defaultProbeDir: URL {
+        URL(fileURLWithPath: appSupportPath).appendingPathComponent("QuotaBar", isDirectory: true)
+            .appendingPathComponent("probe", isDirectory: true)
+    }
+
+    /// `claude -p "/usage"` dans l'emplacement privé.
+    func refresh(slotDir: String) async -> Result<Exit, Failure> {
+        await run(slotDir: slotDir, arguments: PrivateSlot.refreshArguments)
+    }
+
+    /// `claude auth logout` dans l'emplacement privé.
+    func logout(slotDir: String) async -> Result<Exit, Failure> {
+        await run(slotDir: slotDir, arguments: PrivateSlot.logoutArguments)
+    }
+
+    private func run(slotDir: String, arguments: [String]) async -> Result<Exit, Failure> {
+        guard PrivateSlot.isPrivate(slotDir, appSupport: appSupport) else { return .failure(.notPrivate) }
         let shell: LoginShell
         do {
             shell = try await LoginShell.resolve()
@@ -42,21 +62,21 @@ struct DelegatedRefresher: Sendable {
         }
         try? FileManager.default.createDirectory(at: probeDir, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
-        let environment = DelegatedRefreshCommand.environment(base: ProcessInfo.processInfo.environment,
-                                                              account: account, path: shell.path)
+        try? FileManager.default.createDirectory(atPath: slotDir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        let environment = PrivateSlot.environment(base: ProcessInfo.processInfo.environment, dir: slotDir, path: shell.path)
         let claude = shell.claudePath
         let cwd = probeDir.path
-        let timeout = policy.timeout
+        let policy = timeout
         return await Task.detached {
-            Self.spawnAndWait(executable: claude, arguments: DelegatedRefreshCommand.arguments,
-                              environment: environment, cwd: cwd, timeout: timeout)
+            Self.spawnAndWait(executable: claude, arguments: arguments, environment: environment, cwd: cwd,
+                              policy: policy, clock: SystemUptimeClock())
         }.value
     }
 
-    /// `posix_spawn` dans un nouveau groupe de processus, pour pouvoir tuer `claude` et tout
-    /// ce qu'il a lancé (macOS n'a pas `timeout`). E/S sur `/dev/null`.
+    /// `posix_spawn` dans un nouveau groupe de processus. Délai monotone, SIGTERM seulement.
     private static func spawnAndWait(executable: String, arguments: [String], environment: [String: String],
-                                     cwd: String, timeout: TimeInterval) -> Result<Exit, Failure> {
+                                     cwd: String, policy: RefreshTimeoutPolicy, clock: MonotonicClock) -> Result<Exit, Failure> {
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
@@ -82,31 +102,58 @@ struct DelegatedRefresher: Sendable {
         let status = posix_spawn(&pid, executable, &actions, &attributes, argv, envp)
         guard status == 0 else { return .failure(.spawn(status)) }
 
-        let deadline = Date().addingTimeInterval(timeout)
+        let start = clock.now()
+        var terminateSentAt: TimeInterval?
         var waitStatus: Int32 = 0
-        while Date() < deadline {
+        while true {
             let done = waitpid(pid, &waitStatus, WNOHANG)
-            if done == pid { return .success(.exited(exitCode(waitStatus))) }
+            if done == pid { return .success(terminateSentAt == nil ? .exited(exitCode(waitStatus)) : .timedOut) }
             if done == -1 && errno != EINTR { return .success(.exited(-1)) }
-            usleep(250_000)
-        }
-        // Délai dépassé : tout le groupe, d'abord poliment, puis de force.
-        kill(-pid, SIGTERM)
-        for _ in 0..<8 {
-            if waitpid(pid, &waitStatus, WNOHANG) == pid {
-                kill(-pid, SIGKILL)
+            switch policy.action(elapsed: clock.now() - start, terminateSentAt: terminateSentAt) {
+            case .keepWaiting:
+                usleep(250_000)
+            case .sendTerminate:
+                kill(-pid, SIGTERM)
+                terminateSentAt = clock.now() - start
+            case .abandon:
+                // Jamais SIGKILL : le processus finit seul ; un fil le récolte pour ne pas
+                // laisser de zombie.
+                let child = pid
+                Thread.detachNewThread {
+                    var status: Int32 = 0
+                    _ = waitpid(child, &status, 0)
+                }
                 return .success(.timedOut)
             }
-            usleep(250_000)
         }
-        kill(-pid, SIGKILL)
-        _ = waitpid(pid, &waitStatus, 0)
-        return .success(.timedOut)
     }
 
     private static func exitCode(_ status: Int32) -> Int32 {
         // Équivalents de WIFEXITED / WEXITSTATUS, macros absentes en Swift.
         (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1
+    }
+}
+
+/// Journal des renouvellements, sans secret : `QuotaBar/refresh.log`. Mesure de
+/// `refreshTokenExpiresAt` avant et après chaque renouvellement.
+enum RefreshLog {
+    static var url: URL {
+        URL(fileURLWithPath: DelegatedRefresher.appSupportPath).appendingPathComponent("QuotaBar", isDirectory: true)
+            .appendingPathComponent("refresh.log")
+    }
+
+    static func append(_ entry: RefreshLogEntry) {
+        let url = url
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = Data(entry.line.utf8)
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
     }
 }
 #endif

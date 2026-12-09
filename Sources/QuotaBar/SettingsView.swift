@@ -7,6 +7,9 @@ import SwiftUI
 struct SettingsSection: View {
     @ObservedObject var model: AccountsModel
     @ObservedObject var loginItem: LoginItemController
+    @State private var tokenAccount: UUID?
+    /// Jeton collé : jamais affiché, effacé dès qu'il est rangé.
+    @State private var pastedToken = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -53,6 +56,8 @@ struct SettingsSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+
+            yearTokenField
         }
         .font(.system(size: 12))
         .toggleStyle(.switch)
@@ -61,6 +66,41 @@ struct SettingsSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Palette.surface))
         .onAppear { loginItem.refresh() }
+    }
+
+    /// « Coller un jeton d'un an » : filet quand la connexion privée ne donne rien. Le jeton est
+    /// rangé dans l'élément de trousseau de l'app (compte = e-mail), jamais affiché.
+    private var yearTokenField: some View {
+        let accounts = model.accounts.filter { $0.email != nil }
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("Coller un jeton d'un an")
+            if accounts.isEmpty {
+                Text("Aucun compte avec un e-mail.").font(.system(size: 11)).foregroundStyle(Palette.muted)
+            } else {
+                Picker("Compte", selection: Binding(get: { tokenAccount ?? accounts.first?.id }, set: { tokenAccount = $0 })) {
+                    ForEach(accounts) { account in
+                        Text(account.label).tag(Optional(account.id))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                HStack(spacing: 6) {
+                    SecureField("claude setup-token", text: $pastedToken)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Ranger") {
+                        if let id = tokenAccount ?? accounts.first?.id { model.storeYearToken(pastedToken, for: id) }
+                        pastedToken = ""
+                    }
+                    .disabled(YearToken.sanitize(pastedToken) == nil)
+                }
+                Text("Filet : 5 h et semaine seulement, sans détail par modèle.")
+                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
+            }
+            if let message = model.yearTokenMessage {
+                Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 #endif
