@@ -6,8 +6,10 @@ import SwiftUI
 
 /// État observable de l'app : comptes suivis, état de chaque compte, compte actif, boucles.
 ///
-/// Les jetons sont renouvelés par `claude` lui-même (`DelegatedRefresher`) avant leur
-/// expiration ; l'app n'écrit jamais dans le trousseau.
+/// L'usage de chaque compte se lit avec la connexion PRIVÉE de l'app (`PrivateSlot`), vérifiée
+/// par e-mail ; le jeton d'un an sert de filet. Les jetons privés sont renouvelés par `claude`
+/// lui-même (`DelegatedRefresher`), un à la fois, jamais pendant la veille. L'app n'écrit jamais
+/// dans un emplacement de session de Claude Code.
 @MainActor
 final class AccountsModel: ObservableObject {
     @Published private(set) var accounts: [AccountConfig] = []
@@ -16,6 +18,10 @@ final class AccountsModel: ObservableObject {
     @Published private(set) var activeSlug: String?
     @Published var lastStoreError: String?
     @Published var switchError: String?
+    /// Écart entre le slug de `~/.claude-usage/active` et le compte réellement présent (P4).
+    @Published private(set) var activeMismatch: String?
+    /// Résultat du dernier rangement de jeton d'un an.
+    @Published var yearTokenMessage: String?
     /// Ligne ouverte en carte détaillée (survol), une seule à la fois.
     @Published private(set) var expandedID: UUID?
     /// Horloge de l'étiquette de barre de menus, avancée toutes les 30 s.
@@ -23,7 +29,18 @@ final class AccountsModel: ObservableObject {
 
     private(set) var plan: PollPlan
     let refreshPolicy = RefreshPolicy()
-    private let refresher = DelegatedRefresher(policy: RefreshPolicy(), probeDir: DelegatedRefresher.defaultProbeDir)
+    let appSupport = DelegatedRefresher.appSupportPath
+    let refresher = DelegatedRefresher(timeout: RefreshTimeoutPolicy(), probeDir: DelegatedRefresher.defaultProbeDir,
+                                       appSupport: DelegatedRefresher.appSupportPath)
+    /// Un seul renouvellement ou login à la fois, tous comptes confondus.
+    let serializer = AsyncSerializer()
+    private(set) var wake = WakeGuard()
+    private let uptime = SystemUptimeClock()
+    private var wakeObservers: [NSObjectProtocol] = []
+    private var profileCache = ProfileCache()
+    private var fallbackThrottle = FallbackThrottle()
+    private let profileClient = ProfileClient()
+    private let probeClient = InferenceProbeClient()
     /// Lectures en cours : verrou par compte, renouvellement compris, et lectures autorisées
     /// mises en attente plutôt que perdues.
     private var gate = PollGate()
@@ -111,9 +128,28 @@ final class AccountsModel: ObservableObject {
         activeSlug = activeFile.read()
         if notificationsEnabled { notifier.install() }
         if let slug = env["QUOTABAR_FORCE_HOVER"], !slug.isEmpty { pinHover(slug: slug) }
+        observeSleep()
+        sweepOrphanSlots()
         restartAll()
         watchActiveFile()
         Task { await refreshDetected() }
+    }
+
+    /// Veille et réveil : aucun renouvellement pendant la veille ni dans les 60 s après le
+    /// réveil ; une relecture de tous les comptes part juste après ce délai.
+    private func observeSleep() {
+        let center = NSWorkspace.shared.notificationCenter
+        wakeObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.wake.willSleep() }
+        })
+        wakeObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.wake.didWake(at: self.uptime.now())
+                let delay = self.wake.quietPeriod + 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.restartAll() }
+            }
+        })
     }
 
     static var defaultStoreURL: URL {
@@ -249,7 +285,13 @@ final class AccountsModel: ObservableObject {
     }
 
     func urgency(_ id: UUID, now: Date) -> AccountUrgency? {
-        states[id]?.lastGood.flatMap { AccountUrgency(snapshot: $0, now: now) }
+        snapshot(for: id).flatMap { AccountUrgency(snapshot: $0, now: now) }
+    }
+
+    /// Instantané affichable : seulement s'il est lié à l'e-mail du compte (P5).
+    func snapshot(for id: UUID) -> UsageSnapshot? {
+        guard let account = accounts.first(where: { $0.id == id }) else { return nil }
+        return states[id]?.boundSnapshot(accountEmail: account.email)
     }
 
     /// Compte dont la barre de menus montre les puces : toujours le compte actif.
@@ -288,23 +330,78 @@ final class AccountsModel: ObservableObject {
         }
         activeSlug = activeFile.read()
         expandedID = nil
+        // L'avertissement visait l'ancien emplacement : effacé, puis recalculé pour le nouveau.
+        activeMismatch = nil
+        Task { await checkSessionIdentities() }
     }
 
     /// Relit le fichier `active` toutes les 5 s : `super-claude` ou une autre instance peut l'écrire.
+    /// L'identité réelle des emplacements de session est contrôlée au lancement, à chaque
+    /// changement de slug, puis toutes les minutes (seule une entrée modifiée est réinterrogée).
     private func watchActiveFile() {
         activeWatch = Task { [weak self] in
+            await self?.checkSessionIdentities()
+            var ticks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self else { return }
                 let current = self.activeFile.read()
-                if current != self.activeSlug { self.activeSlug = current }
+                ticks += 1
+                if current != self.activeSlug {
+                    self.activeSlug = current
+                    self.activeMismatch = nil
+                    await self.checkSessionIdentities()
+                } else if ticks % 12 == 0 {
+                    await self.checkSessionIdentities()
+                }
             }
         }
     }
 
+    /// P4 : pour chaque dossier `~/.claude-usage/<slug>`, l'uuid et l'e-mail du compte présent
+    /// dans son emplacement de session, lus par `GET /api/oauth/profile` (lecture seule, Bearer),
+    /// avec un cache `{service, date de modification}`. Écrit `identity.json` (non secret) dans le
+    /// dossier et signale un écart pour l'emplacement actif. Un jeton expiré n'est jamais
+    /// renouvelé ici : l'emplacement est simplement ignoré jusqu'à ce qu'une session le renouvelle.
+    func checkSessionIdentities() async {
+        guard !isDemo else { return }
+        let fm = FileManager.default
+        let slugs = ((try? fm.contentsOfDirectory(atPath: usageRoot)) ?? []).filter { name in
+            var isDir: ObjCBool = false
+            let path = (usageRoot as NSString).appendingPathComponent(name)
+            return !name.hasPrefix(".") && fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        }
+        let active = activeSlug
+        var mismatch: String?
+        for slug in slugs.sorted() {
+            let dir = managedDir(slug: slug)
+            let service = KeychainNaming.service(forSecureStorageDir: dir)
+            guard let modified = await keychain.modificationDate(service: service) else { continue }
+            let key = ProfileCache.Key(service: service, modifiedAt: modified)
+            var profile = profileCache.profile(for: key)
+            if profile == nil, case .success(let creds) = await keychain.readService(service, allowUI: false),
+               !creds.isExpired(at: Date()), case .success(let fetched) = await profileClient.fetch(token: creds.accessToken) {
+                profileCache.store(fetched, for: key)
+                profile = fetched
+                try? IdentityRecord(email: fetched.email, uuid: fetched.uuid, checkedAt: Date()).write(toDir: dir)
+            }
+            if slug == active, let profile {
+                let expected = accounts.first(where: { $0.slug == slug })?.email
+                mismatch = ActiveIdentity.mismatch(slug: slug, expectedEmail: expected, found: profile)
+            }
+        }
+        // Un contrôle commencé avant une bascule ne publie rien pour l'ancien emplacement.
+        guard activeSlug == active else { return }
+        if mismatch != activeMismatch { activeMismatch = mismatch }
+    }
+
     func reloadActive() {
         guard !isDemo else { return }
-        activeSlug = activeFile.read()
+        let current = activeFile.read()
+        guard current != activeSlug else { return }
+        activeSlug = current
+        activeMismatch = nil
+        Task { await checkSessionIdentities() }
     }
 
     // MARK: - Réglages
@@ -354,9 +451,11 @@ final class AccountsModel: ObservableObject {
 
     /// Évalue toujours (pour tenir à jour les alertes vues), n'émet que si l'option est active.
     /// Seule une lecture réussie compte : une erreur laisse l'ancien instantané, déjà évalué.
+    /// Seul un instantané de l'emplacement privé, lié à l'e-mail vérifié, déclenche une alerte.
     private func evaluateAlerts(account: AccountConfig, state: AccountPollState) {
-        guard !isDemo, state.lastError == nil, let snapshot = state.lastGood else { return }
-        let result = UsageAlerts.evaluate(accountID: account.id.uuidString, accountName: account.name,
+        guard !isDemo, state.lastError == nil, state.snapshotSource == .privateSlot,
+              let snapshot = state.boundSnapshot(accountEmail: account.email) else { return }
+        let result = UsageAlerts.evaluate(accountID: account.id.uuidString, accountName: account.label,
                                           snapshot: snapshot, notified: notified)
         if result.notified != notified {
             notified = result.notified
@@ -412,99 +511,243 @@ final class AccountsModel: ObservableObject {
     private func poll(_ id: UUID, allowUI: Bool) async {
         guard accounts.contains(where: { $0.id == id }), gate.enter(id, allowUI: allowUI) else { return }
         var authorized = allowUI
+        var replays = 0
         repeat {
-            await pollOnce(id, allowUI: authorized)
-            // Une lecture autorisée demandée pendant celle-ci est rejouée tout de suite.
+            let stale = await pollOnce(id, allowUI: authorized)
+            // Une lecture autorisée demandée pendant celle-ci est rejouée tout de suite ; une
+            // lecture rendue caduque par un changement d'e-mail aussi (une fois).
             authorized = gate.leave(id)
-        } while authorized
+            if !authorized, stale, replays == 0, accounts.contains(where: { $0.id == id }),
+               gate.enter(id, allowUI: false) {
+                replays += 1
+                continue
+            }
+            if !authorized { break }
+        } while true
     }
 
-    private func pollOnce(_ id: UUID, allowUI: Bool) async {
-        guard let account = accounts.first(where: { $0.id == id }) else { return }
+    /// Lecture d'un compte par son emplacement PRIVÉ. Le jeton proche de l'expiration (ou refusé
+    /// en 401) est d'abord renouvelé par `claude` dans cet emplacement, sous les gardes ; l'usage
+    /// n'est retenu que lié au profil vérifié. Quand la lecture privée ne donne rien, le jeton
+    /// d'un an sert de filet. Jamais de lecture d'un emplacement de session pour l'usage.
+    /// Renvoie vrai si le résultat a été jeté parce que l'e-mail du compte a changé entre-temps.
+    @discardableResult
+    private func pollOnce(_ id: UUID, allowUI: Bool) async -> Bool {
+        guard let account = accounts.first(where: { $0.id == id }) else { return false }
         var state = states[id] ?? AccountPollState()
+        guard let email = account.email, !email.isEmpty else {
+            state.connection = .needsConnect
+            return !commit(account, state, email: nil)
+        }
+        let slotDir = account.privateSlotDir(appSupport: appSupport)
+        let service = PrivateSlot.service(forDir: slotDir)
+        var read: SlotRead
+        var unauthorized = false
+        var refused: String?
+        var usage = PrivateUsageOutcome.notAttempted
 
-        switch await keychain.read(account: account, allowUI: allowUI) {
+        switch await keychain.readPrivate(slotDir: slotDir, allowUI: allowUI) {
+        case .failure(.credentialsNotFound):
+            read = .absent
+        case .failure(.loginRequired):
+            read = .empty
         case .failure(let error):
-            state.credentialsReadable = false
+            read = .unreadable
             state.recordFailure(error, at: Date())
         case .success(var creds):
-            // Jeton renouvelé ailleurs (une session claude) : le backoff n'a plus lieu d'être.
-            if !state.refresh.inProgress, RefreshPolicy.didAdvance(before: state.tokenExpiresAt, after: creds.expiresAt),
-               state.tokenExpiresAt != nil {
-                state.refresh.recordSuccess(at: Date())
-            }
             remember(creds, in: &state)
-            if !creds.hasRefreshToken {
-                state.recordFailure(.loginRequired, at: Date())
+            guard creds.hasRefreshToken else {
+                read = .empty
                 break
             }
+            read = .credentials(CredentialFacts(creds))
             var refreshed = false
             if refreshPolicy.trigger(expiresAt: creds.expiresAt, hasRefreshToken: true, now: Date()) != nil,
-               let renewed = await delegatedRefresh(account, before: creds, state: &state) {
+               let renewed = await delegatedRefresh(account, slotDir: slotDir, before: creds, state: &state) {
                 creds = renewed
                 refreshed = true
             }
             if creds.isExpired(at: Date()) {
-                state.recordFailure(state.refresh.isDefinitive(policy: refreshPolicy) ? .refreshFailed : .tokenExpired, at: Date())
+                if state.refresh.isDefinitive(policy: refreshPolicy) {
+                    unauthorized = true
+                } else {
+                    state.recordFailure(.tokenExpired, at: Date())
+                }
                 break
             }
             var result = await client.fetch(token: creds.accessToken)
-            if case .failure(.unauthorized) = result {
-                if refreshed {
-                    // 401 juste après un renouvellement réussi : le jeton neuf est refusé.
-                    state.refresh.recordRejectedAfterSuccess(at: Date(), policy: refreshPolicy)
-                } else if let renewed = await delegatedRefresh(account, before: creds, state: &state) {
-                    creds = renewed
-                    result = await client.fetch(token: creds.accessToken)
-                    if case .failure(.unauthorized) = result {
-                        state.refresh.recordRejectedAfterSuccess(at: Date(), policy: refreshPolicy)
-                    }
-                }
+            if case .failure(.unauthorized) = result, !refreshed,
+               let renewed = await delegatedRefresh(account, slotDir: slotDir, before: creds, state: &state) {
+                creds = renewed
+                result = await client.fetch(token: creds.accessToken)
             }
             switch result {
             case .success(let snapshot):
-                state.refresh.rejectedAfterSuccess = false
-                state.recordSuccess(snapshot, at: Date())
-            case .failure(.unauthorized) where state.refresh.isDefinitive(policy: refreshPolicy):
-                state.recordFailure(.refreshFailed, at: Date())
+                // Le profil est lu avec le jeton même qui a servi à l'usage.
+                switch await verifiedProfile(service: service, token: creds.accessToken) {
+                case .success(let profile):
+                    switch IdentityCheck.verify(expected: email, profile: profile) {
+                    case .verified(let profile):
+                        usage = .success
+                        state.refresh.rejectedAfterSuccess = false
+                        state.verifiedEmail = profile.email
+                        state.recordSuccess(snapshot, at: Date(), boundTo: profile.email, source: .privateSlot)
+                    case .refused(let actual):
+                        usage = .failed
+                        refused = actual
+                        state.verifiedEmail = nil
+                        if state.snapshotSource == .privateSlot { state.dropSnapshot() }
+                    }
+                case .failure(let error):
+                    // Sans identité vérifiée, l'instantané n'est pas retenu.
+                    usage = .failed
+                    state.recordFailure(AccountError(error), at: Date())
+                }
+            case .failure(.unauthorized):
+                usage = .failed
+                unauthorized = true
+                state.recordFailure(.unauthorized, at: Date())
+            case .failure(.rateLimited(let retryAfter)):
+                usage = .rateLimited
+                state.recordFailure(.rateLimited(retryAfter: retryAfter), at: Date())
             case .failure(let error):
+                usage = .failed
                 state.recordFailure(AccountError(error), at: Date())
             }
         }
-        guard accounts.contains(where: { $0.id == id }) else { return }
-        states[id] = state
-        writeStatusFile()
-        evaluateAlerts(account: account, state: state)
+
+        if let refused {
+            state.connection = .refused(actual: refused)
+        } else {
+            state.connection = ConnectionRule.state(email: email, read: read, unauthorizedAfterRefresh: unauthorized,
+                                                    previous: state.connection)
+        }
+        if ConnectionRule.usesFallback(state.connection, privateUsage: usage) {
+            await yearTokenFallback(account, email: email, state: &state)
+        }
+        return !commit(account, state, email: email)
     }
 
-    /// Retient l'échéance et la présence du refresh token, jamais leurs valeurs.
+    /// Retient l'état d'un tour, seulement si le compte existe encore avec le même e-mail : une
+    /// lecture commencée avant un changement d'e-mail ne restaure ni l'ancien état ni ses alertes.
+    @discardableResult
+    private func commit(_ account: AccountConfig, _ state: AccountPollState, email: String?) -> Bool {
+        guard let current = accounts.first(where: { $0.id == account.id }) else { return true }
+        guard current.email == email else { return false }
+        states[account.id] = state
+        writeStatusFile()
+        evaluateAlerts(account: current, state: state)
+        return true
+    }
+
+    /// Profil de l'emplacement privé, en cache par empreinte du jeton qui a servi à la requête.
+    private func verifiedProfile(service: String, token: String) async -> Result<OAuthProfile, UsageFetchError> {
+        let key = ProfileCache.Key(service: service, token: token)
+        if let cached = profileCache.profile(for: key) { return .success(cached) }
+        let result = await profileClient.fetch(token: token)
+        if case .success(let profile) = result { profileCache.store(profile, for: key) }
+        return result
+    }
+
+    /// Filet d'un an : 5 h et semaine lus dans les en-têtes d'un `POST /v1/messages` minimal, au
+    /// plus une fois toutes les 15 min par compte. L'instantané garde sa source (`yearToken`) :
+    /// détail par modèle indisponible, ni alerte ni `status.json`.
+    private func yearTokenFallback(_ account: AccountConfig, email: String, state: inout AccountPollState) async {
+        guard await keychain.hasYearToken(email: email) else { return }
+        let now = Date()
+        guard fallbackThrottle.canProbe(account.id, now: now) else { return }
+        guard let token = await keychain.readYearToken(email: email) else { return }
+        fallbackThrottle.record(account.id, at: now)
+        switch await probeClient.fetch(token: token) {
+        case .success(let snapshot):
+            state.recordSuccess(snapshot, at: now, boundTo: email, source: .yearToken)
+        case .failure(let error):
+            state.recordFailure(AccountError(error), at: now)
+        }
+    }
+
+    /// Retient les échéances et la présence du refresh token, jamais leurs valeurs.
     private func remember(_ creds: OAuthCredentials, in state: inout AccountPollState) {
         state.subscriptionType = creds.subscriptionType
         state.rateLimitTier = creds.rateLimitTier
         state.tokenExpiresAt = creds.expiresAt
         state.tokenHasRefresh = creds.hasRefreshToken
+        state.loginExpiresAt = creds.refreshTokenExpiresAt
         state.credentialsReadable = true
     }
 
-    /// Renouvellement délégué : lance `claude -p "/usage"` sur le compte, puis relit l'entrée.
-    /// Renvoie les identifiants relus si `expiresAt` a avancé, nil sinon (échec, backoff en
-    /// cours). Pendant l'exécution, le dernier bon instantané reste affiché avec « renouvellement… ».
-    private func delegatedRefresh(_ account: AccountConfig, before: OAuthCredentials,
+    /// Vrai si le compte existe encore avec cet e-mail.
+    private func stillTracked(_ id: UUID, email: String?) -> Bool {
+        accounts.first(where: { $0.id == id }).map { $0.email == email } ?? false
+    }
+
+    /// Renouvellement délégué dans l'emplacement privé : `claude -p "/usage"`, puis relecture.
+    /// Gardes : rien pendant la veille ni dans les 60 s après le réveil (vérifié encore au moment
+    /// du lancement), un seul `claude` à la fois (sérialiseur global, gardé jusqu'à la fin réelle
+    /// du processus), délai monotone sans SIGKILL, journal sans secret. Renvoie les identifiants
+    /// relus si `expiresAt` a avancé, nil sinon.
+    private func delegatedRefresh(_ account: AccountConfig, slotDir: String, before: OAuthCredentials,
                                   state: inout AccountPollState) async -> OAuthCredentials? {
-        // Le compte a pu être retiré pendant la lecture du trousseau : pas de renouvellement
-        // pour un compte qui n'est plus suivi, et aucun état recréé pour lui.
-        guard accounts.contains(where: { $0.id == account.id }), state.refresh.begin(at: Date()) else { return nil }
+        guard stillTracked(account.id, email: account.email), wake.allowsRefresh(at: uptime.now()),
+              state.refresh.begin(at: Date()) else { return nil }
         if states[account.id] == nil { states[account.id] = state }
         states[account.id]?.refresh.inProgress = true
-        _ = await refresher.run(account: account)
-        let after = await keychain.read(account: account, allowUI: false)
+        await serializer.acquire()
+        // Pendant l'attente : compte retiré ou changé, veille, ou login qui a remplacé l'entrée.
+        guard stillTracked(account.id, email: account.email), !Task.isCancelled else {
+            serializer.release()
+            states[account.id]?.refresh.inProgress = false
+            state.refresh.inProgress = false
+            return nil
+        }
+        var current = before
+        if case .success(let fresh) = await keychain.readPrivate(slotDir: slotDir) { current = fresh }
+        let alreadyNew = RefreshPolicy.didAdvance(before: before.expiresAt, after: current.expiresAt)
+        var exit = DelegatedRefresher.Exit.skipped
+        var launchFailure: String?
+        if !alreadyNew {
+            let id = account.id
+            let email = account.email
+            let gate: @Sendable () async -> Bool = { [weak self] in
+                await MainActor.run {
+                    guard let self else { return false }
+                    return self.wake.allowsRefresh(at: self.uptime.now()) && self.stillTracked(id, email: email)
+                }
+            }
+            switch await refresher.refresh(slotDir: slotDir, shouldLaunch: gate) {
+            case .success(let value): exit = value
+            case .failure(let failure): launchFailure = "\(failure)"
+            }
+        }
+        if case .abandoned(let pid) = exit {
+            // Le processus vit encore : le sérialiseur reste pris jusqu'à sa fin réelle.
+            let serializer = serializer
+            Task.detached {
+                await DelegatedRefresher.waitForExit(pid)
+                serializer.release()
+            }
+        } else {
+            serializer.release()
+        }
+        let after = await keychain.readPrivate(slotDir: slotDir)
+        let renewed: OAuthCredentials? = if case .success(let value) = after { value } else { nil }
+        let advanced = RefreshPolicy.didAdvance(before: before.expiresAt, after: renewed?.expiresAt)
+        RefreshLog.append(RefreshLogEntry(at: Date(), accountID: account.id,
+                                          outcome: "\(launchFailure.map { "failed(\($0))" } ?? exit.label) advanced=\(advanced)",
+                                          expiresBefore: before.expiresAt, expiresAfter: renewed?.expiresAt,
+                                          refreshExpiresBefore: before.refreshTokenExpiresAt,
+                                          refreshExpiresAfter: renewed?.refreshTokenExpiresAt))
         guard accounts.contains(where: { $0.id == account.id }) else { return nil }
         states[account.id]?.refresh.inProgress = false
-        if case .success(let renewed) = after,
-           RefreshPolicy.didAdvance(before: before.expiresAt, after: renewed.expiresAt) {
+        if advanced, let renewed {
             state.refresh.recordSuccess(at: Date())
             remember(renewed, in: &state)
             return renewed
+        }
+        if exit == .skipped && launchFailure == nil {
+            // Rien n'a été lancé (veille, garde) : pas un échec.
+            state.refresh.inProgress = false
+            return nil
         }
         state.refresh.recordFailure(at: Date(), policy: refreshPolicy)
         return nil
@@ -527,26 +770,38 @@ final class AccountsModel: ObservableObject {
         pollNow(id, allowUI: true)
     }
 
-    /// Diagnostic : `status.json` à côté de `accounts.json`, avec les % et les erreurs de chaque
-    /// compte, jamais de jeton.
+    /// Diagnostic : `status.json` à côté de `accounts.json`, jamais de jeton. Un instantané n'y est
+    /// écrit que s'il vient de l'emplacement privé et qu'il est lié à l'e-mail vérifié
+    /// (`verifiedEmail`) ; le nom est alors cet e-mail vérifié.
     private func writeStatusFile() {
         struct Entry: Encodable {
             let name: String
+            let email: String?
+            let verifiedEmail: String?
             let slug: String
             let dir: String
             let storage: String
             let active: Bool
+            let connection: String
             let plan: String?
+            let source: String?
             let snapshot: UsageSnapshot?
             let seenAt: Date?
+            let loginExpiresAt: Date?
             let error: String?
         }
         let activeID = activeAccount?.id
-        let entries = accounts.map { account in
+        let entries = accounts.map { account -> Entry in
             let state = states[account.id]
-            return Entry(name: account.name, slug: account.slug, dir: account.dir, storage: account.storage.rawValue,
-                         active: account.id == activeID, plan: state?.subscriptionType,
-                         snapshot: state?.lastGood, seenAt: state?.lastGoodAt, error: state?.lastError?.message)
+            let bound = state?.snapshotSource == .privateSlot
+                && SnapshotBinding.isBound(snapshotEmail: state?.snapshotEmail, accountEmail: account.email)
+            let verified = bound ? state?.snapshotEmail : nil
+            return Entry(name: verified ?? account.label, email: account.email, verifiedEmail: verified,
+                         slug: account.slug, dir: account.dir, storage: account.storage.rawValue,
+                         active: account.id == activeID, connection: Self.connectionCode(state?.connection ?? .needsConnect),
+                         plan: state?.subscriptionType, source: bound ? SnapshotSource.privateSlot.rawValue : nil,
+                         snapshot: bound ? state?.lastGood : nil, seenAt: bound ? state?.lastGoodAt : nil,
+                         loginExpiresAt: state?.loginExpiresAt, error: state?.lastError?.message)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -554,6 +809,15 @@ final class AccountsModel: ObservableObject {
         let url = store.fileURL.deletingLastPathComponent().appendingPathComponent("status.json")
         try? encoder.encode(entries).write(to: url, options: .atomic)
         PopoverSnapshot.renderIfRequested(model: self)
+    }
+
+    private static func connectionCode(_ state: ConnectionState) -> String {
+        switch state {
+        case .connected: return "connected"
+        case .needsConnect: return "needsConnect"
+        case .reconnectRequired: return "reconnectRequired"
+        case .refused: return "refused"
+        }
     }
 
     // MARK: - Gestion des comptes
@@ -569,13 +833,73 @@ final class AccountsModel: ObservableObject {
         return Slug.unique(name, taken: taken)
     }
 
-    /// Enregistre un compte créé par le flux de login, puis le lit.
-    func registerManaged(name: String, slug: String) {
-        guard !accounts.contains(where: { $0.slug == slug }) else { return }
-        let account = AccountConfig(name: name, slug: slug, dir: managedDir(slug: slug), storage: .secureStorageDir)
-        accounts.append(account)
+    /// Compte à créer pour un e-mail : son dossier de session est `~/.claude-usage/<slug de
+    /// l'e-mail>` (bascule de `super-claude`), son usage passe par son emplacement privé.
+    func newAccount(email: String) -> AccountConfig {
+        let slug = uniqueSlug(for: email)
+        return AccountConfig(name: email, slug: slug, dir: managedDir(slug: slug), storage: .secureStorageDir, email: email)
+    }
+
+    /// Login privé vérifié : le compte est enregistré (s'il est nouveau) ou mis à jour, puis lu.
+    func loginVerified(_ account: AccountConfig, profile: OAuthProfile, isNew: Bool) {
+        var account = account
+        account.email = profile.email
+        account.name = profile.email
+        if let index = accounts.firstIndex(where: { $0.id == account.id }) {
+            if !EmailIdentity.same(accounts[index].email, profile.email) { states[account.id]?.dropSnapshot() }
+            accounts[index] = account
+        } else if isNew {
+            accounts.append(account)
+        }
+        var state = states[account.id] ?? AccountPollState()
+        state.connection = .connected
+        state.verifiedEmail = profile.email
+        state.refresh = RefreshState()
+        states[account.id] = state
         persist()
         pollNow(account.id)
+    }
+
+    /// Le navigateur a connecté un autre compte : rien n'est gardé.
+    func identityRefused(_ id: UUID, actual: String) {
+        guard var state = states[id] else { return }
+        state.connection = .refused(actual: actual)
+        states[id] = state
+        writeStatusFile()
+    }
+
+    /// Range (ou remplace) le jeton d'un an d'un compte dans l'élément de l'app.
+    func storeYearToken(_ pasted: String, for id: UUID) {
+        // Démo : aucune écriture ni aucun appel réseau.
+        guard !isDemo else {
+            yearTokenMessage = "Indisponible en démo."
+            return
+        }
+        guard let account = accounts.first(where: { $0.id == id }), let email = account.email else {
+            yearTokenMessage = "Choisissez un compte qui a un e-mail."
+            return
+        }
+        do {
+            try YearTokenStore.store(pasted, email: email)
+            yearTokenMessage = "Jeton d'un an rangé pour \(email)."
+            fallbackThrottle.reset(id)
+            pollNow(id)
+        } catch {
+            yearTokenMessage = "Rangement impossible : \(error.localizedDescription)"
+        }
+    }
+
+    /// Change l'e-mail d'un compte : l'ancienne connexion privée ne vaut plus, reconnexion requise.
+    func setEmail(_ id: UUID, to email: String) {
+        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard EmailIdentity.isPlausible(trimmed), let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        guard !EmailIdentity.same(accounts[index].email, trimmed) else { return }
+        accounts[index].email = trimmed
+        accounts[index].name = trimmed
+        states[id]?.dropSnapshot()
+        states[id]?.verifiedEmail = nil
+        persist()
+        pollNow(id)
     }
 
     /// Importe un dossier existant (`~/.claude`, `~/.claude-*`) utilisé comme `CLAUDE_CONFIG_DIR`.
@@ -584,7 +908,8 @@ final class AccountsModel: ObservableObject {
         guard !accounts.contains(where: { $0.storage == .configDir && KeychainNaming.normalize($0.dir, home: home) == normalized }) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmed.isEmpty ? ConfigDirDiscovery.defaultLabel(for: normalized) : trimmed
-        let account = AccountConfig(name: finalName, slug: uniqueSlug(for: finalName), dir: normalized, storage: .configDir)
+        let account = AccountConfig(name: finalName, slug: uniqueSlug(for: finalName), dir: normalized, storage: .configDir,
+                                    email: EmailIdentity.isPlausible(finalName) ? finalName : nil)
         accounts.append(account)
         persist()
         pollNow(account.id)
@@ -600,6 +925,19 @@ final class AccountsModel: ObservableObject {
     }
 
     func remove(_ id: UUID) {
+        // La connexion privée du compte est fermée par `claude` lui-même, puis son dossier retiré.
+        if let account = accounts.first(where: { $0.id == id }), !isDemo {
+            let slotDir = account.privateSlotDir(appSupport: appSupport)
+            let refresher = refresher
+            let serializer = serializer
+            let appSupport = appSupport
+            Task { [weak self] in
+                let cleared = await Self.closePrivateSlot(slotDir, appSupport: appSupport, refresher: refresher, serializer: serializer)
+                if !cleared {
+                    self?.lastStoreError = "Déconnexion privée de \(account.label) en attente : nouvel essai au prochain lancement."
+                }
+            }
+        }
         gate.forget(id)
         loops[id]?.cancel()
         loops[id] = nil
@@ -608,6 +946,48 @@ final class AccountsModel: ObservableObject {
         if expandedID == id { expandedID = nil }
         persist()
         Task { await refreshDetected() }
+    }
+
+    /// `claude auth logout` dans un emplacement privé, puis retrait du dossier. Le dossier n'est
+    /// retiré que si `claude` a confirmé la déconnexion : sinon il reste, et c'est lui qui garde la
+    /// trace du nettoyage à refaire (`sweepOrphanSlots`). Vrai si l'emplacement est vidé.
+    nonisolated static func closePrivateSlot(_ slotDir: String, appSupport: String, refresher: DelegatedRefresher,
+                                             serializer: AsyncSerializer) async -> Bool {
+        guard PrivateSlot.isPrivate(slotDir, appSupport: appSupport) else { return false }
+        guard FileManager.default.fileExists(atPath: slotDir) else { return true }
+        await serializer.acquire()
+        let result = await refresher.logout(slotDir: slotDir)
+        if case .success(.abandoned(let pid)) = result { await DelegatedRefresher.waitForExit(pid) }
+        serializer.release()
+        guard case .success(.exited(0)) = result else { return false }
+        try? FileManager.default.removeItem(atPath: slotDir)
+        return true
+    }
+
+    /// Au lancement : les emplacements privés sans compte (déconnexion restée en attente) sont
+    /// refermés.
+    private func sweepOrphanSlots() {
+        // accounts.json illisible : tout paraîtrait orphelin. Ne rien toucher.
+        guard !isDemo, lastStoreError == nil else { return }
+        let root = PrivateSlot.root(appSupport: appSupport)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []
+        let orphans = PrivateSlot.orphans(slotNames: names, accountIDs: accounts.map(\.id))
+        guard !orphans.isEmpty else { return }
+        let refresher = refresher
+        let serializer = serializer
+        let appSupport = appSupport
+        Task { [weak self] in
+            var pending = 0
+            for name in orphans {
+                let dir = (root as NSString).appendingPathComponent(name)
+                if !(await Self.closePrivateSlot(dir, appSupport: appSupport, refresher: refresher, serializer: serializer)) {
+                    pending += 1
+                }
+            }
+            if pending > 0 {
+                self?.lastStoreError = "\(pending) déconnexion(s) privée(s) en attente : claude est-il installé ?"
+            }
+        }
     }
 
     func refreshDetected() async {
@@ -636,11 +1016,14 @@ final class AccountsModel: ObservableObject {
         login.present(target: nil)
     }
 
-    /// Le flux de login ne s'ouvre que pour un login vraiment mort (`ReconnectRule`).
-    func presentReconnect(_ id: UUID) {
-        guard let account = accounts.first(where: { $0.id == id }),
-              ReconnectRule.shouldOffer(states[id]?.lastError) else { return }
+    /// « Connecter » / « Reconnecter » : login dans l'emplacement privé du compte.
+    func presentConnect(_ id: UUID) {
+        guard let account = accounts.first(where: { $0.id == id }) else { return }
         login.present(target: account)
+    }
+
+    func connectionState(_ id: UUID) -> ConnectionState {
+        states[id]?.connection ?? .needsConnect
     }
 
     func presentImport() {
@@ -663,19 +1046,20 @@ final class AccountsModel: ObservableObject {
         importConfigDir(dir, name: name)
     }
 
-    func presentRename(_ id: UUID) {
+    func presentEditEmail(_ id: UUID) {
         guard let account = accounts.first(where: { $0.id == id }) else { return }
         NSApp.activate(ignoringOtherApps: true)
-        guard let name = Self.askText(title: "Renommer le compte", message: account.dir, initial: account.name, placeholder: "Nom") else { return }
-        rename(id, to: name)
+        guard let email = Self.askText(title: "E-mail du compte", message: "La connexion privée sera à refaire.",
+                                       initial: account.email ?? "", placeholder: "user@example.com") else { return }
+        setEmail(id, to: email)
     }
 
     func presentRemove(_ id: UUID) {
         guard let account = accounts.first(where: { $0.id == id }) else { return }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Retirer « \(account.name) » ?"
-        alert.informativeText = "Le compte n'est plus suivi. Rien n'est touché dans \(account.dir) ni dans le trousseau."
+        alert.messageText = "Retirer « \(account.label) » ?"
+        alert.informativeText = "Le compte n'est plus suivi et sa connexion privée est fermée. Rien n'est touché dans \(account.dir) ni dans les sessions Claude Code."
         alert.addButton(withTitle: "Retirer")
         alert.addButton(withTitle: "Annuler")
         if alert.runModal() == .alertFirstButtonReturn { remove(id) }
@@ -723,7 +1107,8 @@ final class AccountsModel: ObservableObject {
         let raw = Array(all.prefix(min(max(count, 1), all.count)))
         for (index, entry) in raw.enumerated() {
             let slug = Slug.make(entry.0)
-            let account = AccountConfig(name: entry.0, slug: slug, dir: managedDir(slug: slug), storage: .secureStorageDir)
+            let email = "\(slug)@example.com"
+            let account = AccountConfig(name: email, slug: slug, dir: managedDir(slug: slug), storage: .secureStorageDir, email: email)
             accounts.append(account)
             var state = AccountPollState()
             state.subscriptionType = entry.1
@@ -731,7 +1116,9 @@ final class AccountsModel: ObservableObject {
             var snapshot = UsageSnapshot(session: entry.2.map { window(.session, "session", $0.0, elapsed: $0.1) },
                                          weekly: window(.weekly, "weekly", entry.3.0, elapsed: entry.3.1))
             if let scoped = entry.4 { snapshot.scoped = [window(.scoped, "fable", scoped.0, elapsed: scoped.1)] }
-            state.recordSuccess(snapshot, at: now.addingTimeInterval(-60))
+            state.recordSuccess(snapshot, at: now.addingTimeInterval(-60), boundTo: email, source: .privateSlot)
+            state.connection = .connected
+            state.verifiedEmail = email
             if index == 3 { state.recordFailure(.rateLimited(retryAfter: nil), at: now) }
             states[account.id] = state
         }

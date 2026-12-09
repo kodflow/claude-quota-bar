@@ -10,13 +10,17 @@ public struct OAuthCredentials: Sendable, Equatable, CustomStringConvertible, Cu
     public let rateLimitTier: String?
     /// Faux quand `refreshToken` est vide ou absent : le login est mort, il faut `/login`.
     public let hasRefreshToken: Bool
+    /// Fin de validité du refresh token, quand Claude Code la range : fin de la connexion.
+    public let refreshTokenExpiresAt: Date?
 
-    public init(accessToken: String, expiresAt: Date?, subscriptionType: String?, rateLimitTier: String?, hasRefreshToken: Bool) {
+    public init(accessToken: String, expiresAt: Date?, subscriptionType: String?, rateLimitTier: String?, hasRefreshToken: Bool,
+                refreshTokenExpiresAt: Date? = nil) {
         self.accessToken = accessToken
         self.expiresAt = expiresAt
         self.subscriptionType = subscriptionType
         self.rateLimitTier = rateLimitTier
         self.hasRefreshToken = hasRefreshToken
+        self.refreshTokenExpiresAt = refreshTokenExpiresAt
     }
 
     public func isExpired(at now: Date) -> Bool {
@@ -43,7 +47,16 @@ public enum CredentialsDecodingError: Error, Equatable, CustomStringConvertible 
         case .notJSON: return "identifiants illisibles (JSON invalide)"
         case .missingOAuthBlock: return "pas de login claude.ai dans ce dossier"
         case .overflowNotSupported: return "entrée trousseau en débordement, non prise en charge"
-        case .missingAccessToken: return "jeton vide : relancer /login dans claude"
+        case .missingAccessToken: return "jeton vide : reconnexion requise"
+        }
+    }
+
+    /// Erreur affichable. Un jeton vide est un login mort : « reconnexion requise », avec le
+    /// bouton (`.loginRequired`), pas une simple erreur d'identifiants.
+    public var accountError: AccountError {
+        switch self {
+        case .missingAccessToken: return .loginRequired
+        default: return .credentialsInvalid(description)
         }
     }
 }
@@ -64,12 +77,14 @@ public enum OAuthCredentialsDecoder {
         // expiresAt est en millisecondes depuis l'epoch.
         let expiresAt = UsageDecoder.number(oauth["expiresAt"]).map { Date(timeIntervalSince1970: $0 / 1000) }
         let refresh = oauth["refreshToken"] as? String
+        let refreshExpiresAt = UsageDecoder.number(oauth["refreshTokenExpiresAt"]).map { Date(timeIntervalSince1970: $0 / 1000) }
         return OAuthCredentials(
             accessToken: token,
             expiresAt: expiresAt,
             subscriptionType: oauth["subscriptionType"] as? String,
             rateLimitTier: oauth["rateLimitTier"] as? String,
-            hasRefreshToken: !(refresh ?? "").isEmpty
+            hasRefreshToken: !(refresh ?? "").isEmpty,
+            refreshTokenExpiresAt: refreshExpiresAt
         )
     }
 }

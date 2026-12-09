@@ -1,20 +1,22 @@
 # claude-quota-bar
 
 Application de barre de menus macOS qui suit en même temps les quotas Claude
-(session 5 h, hebdomadaire, par modèle, resets) de plusieurs comptes locaux,
-chacun défini par son `CLAUDE_CONFIG_DIR`.
+(session 5 h, hebdomadaire, par modèle, resets) de plusieurs comptes, chacun lu par
+sa propre connexion Claude, privée à l'app et vérifiée par e-mail.
 
 ## En bref
 
 QuotaBar affiche dans la barre de menus macOS les quotas Claude (session 5 h,
-hebdomadaire, par modèle) de plusieurs comptes à la fois, chaque compte étant défini
-par son dossier `CLAUDE_CONFIG_DIR`.
+hebdomadaire, par modèle) de plusieurs comptes à la fois. Chaque compte a une connexion
+Claude propre à l'app, séparée des sessions de travail : un incident de l'app ne
+déconnecte plus jamais une session.
 
 - **Prérequis** : macOS 13+ et Swift 6.
 - **Compilation** : `swift test` pour les tests, `make app` pour assembler `QuotaBar.app`.
-- **Données lues** : les identifiants Claude Code du trousseau, en lecture seule, via
-  `/usr/bin/security` ; l'app n'y écrit jamais. Les comptes ajoutés sont rangés dans
-  `~/Library/Application Support/QuotaBar/`.
+- **Données lues** : les identifiants de l'emplacement privé de chaque compte, écrits par
+  `claude` seul et relus via `/usr/bin/security`. L'app n'écrit jamais dans un emplacement
+  de session de Claude Code et n'appelle jamais l'endpoint de jetons OAuth. Les comptes sont
+  rangés dans `~/Library/Application Support/QuotaBar/`.
 - **Avertissement** : l'app interroge un endpoint non documenté, qui peut changer
   sans préavis.
 
@@ -70,42 +72,54 @@ make app && open QuotaBar.app
   Le défilement manuel est à l'utilisateur : aucun recentrage, la ligne ouverte se replie au
   premier mouvement et rien ne s'ouvre pendant le défilement et 300 ms après. Seul
   ajustement automatique : le bas d'une ligne ouverte hors défilement, ramené en vue.
-- **Ajouter un compte** : bouton du popover, puis choisir le dossier `CLAUDE_CONFIG_DIR`
-  du compte (fichiers cachés visibles) et lui donner un libellé (« Pro 200 », « Perso 20 »).
-  Les dossiers `~/.claude` et `~/.claude-*` qui ont des identifiants sont proposés
-  sous « Dossiers détectés ». Renommer et retirer : menu `…` de chaque carte.
-- Les comptes sont rangés dans `~/Library/Application Support/QuotaBar/accounts.json` ;
+- **Connexion privée (une par compte)** : chaque compte a son emplacement
+  `~/Library/Application Support/QuotaBar/slots/<id>`, passé à `claude` dans
+  `CLAUDE_CONFIG_DIR` et `CLAUDE_SECURESTORAGE_CONFIG_DIR` (entrée trousseau
+  `Claude Code-credentials-<sha256(dossier)[:8]>`, écrite par `claude` seul).
+  « Ajouter un compte » demande l'e-mail ; « Connecter » lance
+  `claude auth login --claudeai --email <e-mail>` dans cet emplacement : le navigateur, déjà
+  connecté, n'a plus qu'à autoriser. Ensuite `GET /api/oauth/profile` doit renvoyer cet
+  e-mail ; sinon `claude auth logout` dans l'emplacement privé, refus affiché, rien n'est gardé.
+- **Lecture** : `GET /api/oauth/usage` avec le jeton de l'emplacement privé (5 h, semaine,
+  semaine par modèle). Les emplacements des sessions ne servent jamais à l'usage.
+- **Renouvellement délégué** : quand `expiresAt` approche, est dépassé, ou après un 401,
+  `claude -p "/usage" --no-session-persistence --strict-mcp-config --settings
+  '{"disableAllHooks":true,"remoteControlAtStartup":false}'` tourne dans l'emplacement privé
+  (sans variable `ANTHROPIC_*` ni `CLAUDE_CODE_OAUTH_TOKEN`, E/S sur `/dev/null`, cwd
+  `QuotaBar/probe`). Gardes : rien pendant la veille ni dans les 60 s après `didWake` ; délai
+  de 45 s mesuré sur une horloge monotone qui ne compte pas la veille ; à son terme SIGTERM
+  au groupe, jamais SIGKILL (un refresh token ne sert qu'une fois) ; un seul `claude` à la
+  fois, renouvellements et logins confondus. Chaque renouvellement ajoute une ligne sans
+  secret à `QuotaBar/refresh.log` (id du compte, `expiresAt` et `refreshTokenExpiresAt` avant
+  et après). Backoff 1 min, 5 min, puis 15 min.
+- **États** : « Connecter » (aucune connexion privée, cas des comptes existants après la
+  migration) ; « Reconnexion requise » avec le bouton (jeton vide, refresh token absent, 401
+  persistant) ; refus si le profil n'est pas le bon. La fin de la connexion privée
+  (`refreshTokenExpiresAt`) est affichée, en orange 7 jours avant.
+- **Filet d'un an** : Réglages > « Coller un jeton d'un an » range un jeton `claude
+  setup-token` dans l'élément de trousseau de l'app `io.github.kodflow.claude-quota-bar.token`
+  (compte = e-mail). Ce jeton n'a que `user:inference` : usage et profil lui sont refusés. Quand
+  l'emplacement privé ne donne rien, l'app lit 5 h et semaine dans les en-têtes
+  `anthropic-ratelimit-unified-*` d'un `POST /v1/messages` minimal (Haiku, 1 jeton de sortie),
+  au plus une fois toutes les 15 min par compte, et affiche « détail par modèle indisponible ».
+- **Identité** : le libellé d'un compte est son e-mail. Un instantané n'est affiché que lié à
+  l'e-mail du compte ; il n'est écrit dans `status.json` (champ `verifiedEmail`) et ne sert
+  aux alertes que s'il vient de l'emplacement privé vérifié.
+- **Compte actif réel** : pour chaque dossier `~/.claude-usage/<slug>`, l'app lit (lecture
+  seule) le profil du compte présent dans son emplacement de session, avec un cache
+  {service, date de modification}, et écrit `identity.json` (e-mail, uuid, date, rien de
+  secret) dans le dossier. Si l'emplacement nommé par `active` contient un autre compte que
+  son slug, l'écart s'affiche en clair. Un jeton de session expiré n'est jamais renouvelé par
+  l'app.
+- **Bascule** : « Basculer » écrit `~/.claude-usage/active` (sessions lancées ensuite) ; menu
+  `…` : « Connecter / Reconnecter… », « Modifier l'e-mail… », « Retirer… » (la connexion
+  privée est fermée par `claude auth logout`). Importer un dossier existant reste possible
+  depuis l'engrenage.
+- Les comptes sont rangés dans `~/Library/Application Support/QuotaBar/accounts.json`
+  (version 3, champ `email` ; un nom qui est une adresse devient l'e-mail à la migration) ;
   `status.json`, à côté, reprend les % et erreurs de chaque compte (jamais de jeton).
-- **Trousseau, lecture seule** : l'app lit l'entrée `Claude Code-credentials[-<hash>]`
-  de chaque dossier (repli `<dir>/.credentials.json`) et n'y écrit jamais. Les lectures
-  périodiques sont silencieuses ; si l'ACL demande une autorisation, la carte affiche
-  « Autorisation du trousseau requise » et le bouton « Autoriser l'accès » ouvre l'invite
-  système (choisir « Toujours autoriser »). La signature ad hoc de `make app` change à
-  chaque build : l'autorisation est à redonner après une reconstruction.
 - Lecture toutes les 5 min, comptes décalés, backoff exponentiel sur 429 ; le dernier
   bon état reste affiché avec « vu il y a X ».
-- **Renouvellement délégué des jetons** : l'app n'appelle jamais l'endpoint OAuth et
-  n'écrit jamais dans le trousseau (le refresh tourne avec rotation : fait hors de Claude
-  Code, il ferait perdre le login). Quand `expiresAt` est à moins de 5 min, dépassé, ou
-  après un 401, et que le refresh token n'est pas vide, elle lance en arrière-plan, sans
-  navigateur, `claude -p "/usage" --no-session-persistence --strict-mcp-config --settings
-  '{"disableAllHooks":true,"remoteControlAtStartup":false}'` avec la variable du compte
-  (`CLAUDE_SECURESTORAGE_CONFIG_DIR` ou `CLAUDE_CONFIG_DIR`), `DISABLE_AUTOUPDATER=1`, sans
-  aucune variable `ANTHROPIC_*` ni `CLAUDE_CODE_OAUTH_TOKEN`, entrée et sorties sur
-  `/dev/null`, dans un dossier vide `~/Library/Application Support/QuotaBar/probe`. `/usage`
-  est local et ne consomme pas de quota ; Claude Code renouvelle sous ses propres verrous.
-  Au bout de 45 s, le groupe de processus est tué. Succès = `expiresAt` qui avance, relu
-  dans le trousseau (le code de sortie ne compte pas), puis l'usage est relu. Un seul
-  renouvellement à la fois par compte ; après un échec, nouvel essai après 1 min, 5 min,
-  puis 15 min. Une relecture est planifiée vers `expiresAt - 4 min` : tant que l'app
-  tourne, le jeton n'expire pas. Pendant le renouvellement, le dernier bon instantané reste
-  affiché avec « Renouvellement du jeton… ».
-- **Reconnecter** (bouton et menu `…`) n'apparaît que pour un login vraiment mort :
-  refresh token vide, aucun identifiant, ou renouvellement délégué en échec définitif
-  (3 essais sans que `expiresAt` avance, ou 401 juste après un renouvellement réussi).
-  Si, au lancement du login, `claude` renouvelle seulement un jeton encore valide, la
-  fenêtre l'indique (« Jeton renouvelé, pas besoin de reconnexion ») au lieu de
-  « Connecté ».
 - Diagnostic : `QUOTABAR_SNAPSHOT=/tmp/popover.png QuotaBar.app/Contents/MacOS/QuotaBar`
   rend le popover en image après chaque lecture (rendu hors écran, sans flou).
 - Capture de la vraie fenêtre : `QUOTABAR_DEBUG=1 QUOTABAR_DEBUG_FILE=/tmp/qb.txt` active
@@ -127,6 +141,8 @@ Engrenage du popover > « Réglages… » : une petite section repliable s'affic
 - **Rafraîchissement** : 1, 2, 5 (défaut), 10 ou 15 min, gardé dans `UserDefaults` et appliqué
   tout de suite aux boucles de lecture. Seul l'intervalle de base change ; le backoff 429 et
   le renouvellement délégué gardent leur logique.
+- **Coller un jeton d'un an** : choix du compte, champ masqué, « Ranger » : remplace le jeton
+  d'un an de ce compte dans l'élément de trousseau de l'app. Le jeton n'est jamais affiché.
 - **Notifier à 80 % et 95 %** : désactivé par défaut. Notification macOS locale (aucun
   réseau, aucun courriel), une seule fois par fenêtre et par reset ; si les deux seuils sont
   franchis d'un coup, seul le plus haut part. La permission n'est demandée qu'à l'activation.

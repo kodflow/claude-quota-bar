@@ -26,7 +26,8 @@ public struct RefreshPolicy: Sendable, Equatable {
     public var backoffSteps: [TimeInterval]
     /// Échecs d'affilée à partir desquels le login est jugé mort (« Reconnecter » s'affiche).
     public var definitiveAfter: Int
-    /// Durée maximale d'un `claude -p "/usage"` avant que l'app tue son groupe de processus.
+    /// Durée maximale (horloge monotone) d'un `claude -p "/usage"` avant que l'app envoie SIGTERM
+    /// à son groupe de processus ; jamais SIGKILL (voir `RefreshTimeoutPolicy`).
     public var timeout: TimeInterval
     /// Plancher de toute relecture planifiée, contre une boucle serrée.
     public var minimumDelay: TimeInterval
@@ -140,14 +141,17 @@ public enum ReconnectRule {
 public struct CredentialFacts: Sendable, Equatable {
     public var hasRefreshToken: Bool
     public var expiresAt: Date?
+    public var refreshTokenExpiresAt: Date?
 
-    public init(hasRefreshToken: Bool, expiresAt: Date?) {
+    public init(hasRefreshToken: Bool, expiresAt: Date?, refreshTokenExpiresAt: Date? = nil) {
         self.hasRefreshToken = hasRefreshToken
         self.expiresAt = expiresAt
+        self.refreshTokenExpiresAt = refreshTokenExpiresAt
     }
 
     public init(_ credentials: OAuthCredentials) {
-        self.init(hasRefreshToken: credentials.hasRefreshToken, expiresAt: credentials.expiresAt)
+        self.init(hasRefreshToken: credentials.hasRefreshToken, expiresAt: credentials.expiresAt,
+                  refreshTokenExpiresAt: credentials.refreshTokenExpiresAt)
     }
 }
 
@@ -180,6 +184,10 @@ public enum LoginOutcome: Sendable, Equatable {
     /// L'entrée de départ était illisible : identifiants mis à jour, sans pouvoir dire si
     /// c'est un login ou un simple renouvellement.
     case updated
+
+    /// Seul un vrai login peut être annoncé « connecté » : un renouvellement au démarrage de
+    /// `claude` ou une entrée de départ illisible ne le prouvent pas.
+    public var provesLogin: Bool { self == .loggedIn }
 
     /// `before` : l'entrée au lancement du login ; `after` : l'entrée relue après changement.
     /// Un refresh token présent et un jeton encore valide au départ : un changement est un

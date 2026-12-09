@@ -7,6 +7,9 @@ import SwiftUI
 struct SettingsSection: View {
     @ObservedObject var model: AccountsModel
     @ObservedObject var loginItem: LoginItemController
+    @State private var tokenAccount: UUID?
+    /// Jeton collé : jamais affiché, effacé dès qu'il est rangé.
+    @State private var pastedToken = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -53,6 +56,8 @@ struct SettingsSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+
+            yearTokenField
         }
         .font(.system(size: 12))
         .toggleStyle(.switch)
@@ -61,6 +66,49 @@ struct SettingsSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Palette.surface))
         .onAppear { loginItem.refresh() }
+    }
+
+    /// « Coller un jeton d'un an » : filet quand la connexion privée ne donne rien. Le jeton est
+    /// rangé dans l'élément de trousseau de l'app (compte = e-mail), jamais affiché. Le compte doit
+    /// être choisi explicitement parmi ceux qui existent encore : un compte retiré entre-temps
+    /// invalide le choix au lieu de router le jeton ailleurs.
+    @ViewBuilder
+    private var yearTokenField: some View {
+        let accounts = model.accounts.filter { $0.email != nil }
+        let selected = tokenAccount.flatMap { id in accounts.first { $0.id == id }?.id }
+        if !model.isDemo {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Coller un jeton d'un an")
+                if accounts.isEmpty {
+                    Text("Aucun compte avec un e-mail.").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                } else {
+                    Picker("Compte", selection: Binding(get: { selected }, set: { tokenAccount = $0 })) {
+                        Text("Choisir un compte").tag(UUID?.none)
+                        ForEach(accounts) { account in
+                            Text(account.label).tag(Optional(account.id))
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    HStack(spacing: 6) {
+                        SecureField("claude setup-token", text: $pastedToken)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Ranger") {
+                            guard let id = selected else { return }
+                            model.storeYearToken(pastedToken, for: id)
+                            pastedToken = ""
+                        }
+                        .disabled(selected == nil || YearToken.sanitize(pastedToken) == nil)
+                    }
+                    Text("Filet : 5 h et semaine seulement, sans détail par modèle.")
+                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                }
+                if let message = model.yearTokenMessage {
+                    Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 }
 #endif

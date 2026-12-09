@@ -4,45 +4,53 @@ import Foundation
 import QuotaCore
 import SwiftUI
 
-/// Ajout d'un compte et reconnexion : `claude auth login --claudeai` lancé avec la variable du
-/// compte, puis attente de l'entrée trousseau. Le navigateur par défaut s'ouvre ; l'app ne garde
-/// jamais le jeton. Un changement d'entrée ne vaut login que d'après `LoginOutcome` : `claude`
-/// renouvelle un jeton encore valide à son démarrage, ce qui n'est pas une reconnexion.
+/// « Connecter » / « Reconnecter » : `claude auth login --claudeai --email <e-mail>` lancé dans
+/// l'emplacement PRIVÉ du compte (`CLAUDE_CONFIG_DIR` et `CLAUDE_SECURESTORAGE_CONFIG_DIR`), puis
+/// attente de l'entrée trousseau de cet emplacement. Le navigateur, déjà connecté, n'a plus qu'à
+/// autoriser. Ensuite `GET /api/oauth/profile` doit renvoyer l'e-mail du compte ; sinon
+/// `claude auth logout` dans l'emplacement privé, refus, et rien n'est gardé.
+///
+/// Les emplacements des sessions de travail ne sont jamais touchés. Un login passe par le même
+/// sérialiseur global que les renouvellements.
 @MainActor
 final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     enum Phase: Equatable {
         case naming
+        /// En attente du sérialiseur (un renouvellement tourne).
+        case queued
         case starting
         case waiting(since: Date)
-        case succeeded
-        /// `claude` a seulement renouvelé un jeton encore valide : pas besoin de reconnexion.
-        case renewed
+        case verifying
+        case succeeded(String)
         case failed(String)
     }
 
-    @Published var name = ""
+    @Published var email = ""
     @Published private(set) var phase: Phase = .naming
-    /// Compte à reconnecter ; nil pour un nouveau compte.
+    /// Compte à connecter ; nil pour un nouveau compte.
     @Published private(set) var target: AccountConfig?
-    @Published private(set) var dirShown = ""
-    /// Vrai quand l'entrée de départ était illisible : « identifiants mis à jour », pas « connecté ».
-    @Published private(set) var updatedOnly = false
 
     weak var model: AccountsModel?
     private var window: NSWindow?
     private var process: Process?
     private var waiter: Task<Void, Never>?
-    private var createdDir: String?
     private var output = OutputBuffer()
+    /// Tentative en cours : une tentative annulée ou remplacée ne touche plus à rien.
+    private var attempt = UUID()
 
     static let pollInterval: TimeInterval = 2
     static let maxWait: TimeInterval = 5 * 60
 
     var isBusy: Bool {
         switch phase {
-        case .starting, .waiting: return true
+        case .queued, .starting, .waiting, .verifying: return true
         default: return false
         }
+    }
+
+    var title: String {
+        guard let target else { return "Ajouter un compte" }
+        return "Connecter « \(target.label) »"
     }
 
     // MARK: - Fenêtre
@@ -54,12 +62,11 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
             return
         }
         self.target = target
-        name = target?.name ?? ""
-        dirShown = target?.dir ?? ""
+        email = target?.email ?? ""
         phase = .naming
         if window == nil {
             let host = NSHostingView(rootView: LoginView(controller: self))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 230),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 240),
                                   styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
             window.titlebarAppearsTransparent = true
             window.isReleasedWhenClosed = false
@@ -70,10 +77,11 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
             window.center()
             self.window = window
         }
-        window?.title = target == nil ? "Ajouter un compte" : "Reconnecter « \(target!.name) »"
+        window?.title = title
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        if target != nil { start() }
+        // E-mail déjà connu : la connexion part tout de suite.
+        if let known = target?.email, EmailIdentity.isPlausible(known) { start() }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -88,85 +96,96 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
 
     func start() {
         guard let model else { return }
+        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard EmailIdentity.isPlausible(trimmed) else {
+            phase = .failed("Saisissez l'e-mail du compte Claude (ex. user@example.com).")
+            return
+        }
+        if target == nil, model.accounts.contains(where: { EmailIdentity.same($0.email, trimmed) }) {
+            phase = .failed("\(trimmed) est déjà suivi.")
+            return
+        }
         let account: AccountConfig
-        if let target {
+        if var target {
+            target.email = trimmed
             account = target
         } else {
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                phase = .failed("Donnez un nom au compte.")
-                return
-            }
-            let slug = model.uniqueSlug(for: trimmed)
-            account = AccountConfig(name: trimmed, slug: slug, dir: model.managedDir(slug: slug), storage: .secureStorageDir)
-            do {
-                var isDir: ObjCBool = false
-                if !FileManager.default.fileExists(atPath: account.dir, isDirectory: &isDir) {
-                    try FileManager.default.createDirectory(atPath: account.dir, withIntermediateDirectories: true,
-                                                            attributes: [.posixPermissions: 0o700])
-                    createdDir = account.dir
-                }
-            } catch {
-                phase = .failed("Création de \(account.dir) impossible : \(error.localizedDescription)")
-                return
-            }
+            account = model.newAccount(email: trimmed)
         }
-        dirShown = account.dir
-        phase = .starting
+        phase = .queued
         output = OutputBuffer()
-
+        let isNew = target == nil
+        let me = UUID()
+        attempt = me
         waiter = Task { [weak self] in
             guard let self else { return }
-            await self.run(account: account, isNew: self.target == nil)
+            await model.serializer.acquire()
+            defer { model.serializer.release() }
+            guard self.owns(me) else { return }
+            await self.run(account: account, isNew: isNew, attempt: me)
         }
     }
 
     func retry() {
-        if target == nil { phase = .naming } else { start() }
+        if target == nil || target?.email == nil { phase = .naming } else { start() }
     }
 
     func cancel() {
+        // La tentative en cours perd la main : plus aucune de ses suites ne touche la phase ni le
+        // modèle.
+        attempt = UUID()
         waiter?.cancel()
         waiter = nil
         terminateProcess()
-        // Un dossier créé pour rien est retiré s'il est resté vide.
-        if let dir = createdDir, let contents = try? FileManager.default.contentsOfDirectory(atPath: dir), contents.isEmpty {
-            try? FileManager.default.removeItem(atPath: dir)
-        }
-        createdDir = nil
         phase = target == nil ? .naming : .failed("Connexion annulée.")
     }
 
-    private func run(account: AccountConfig, isNew: Bool) async {
-        guard let model else { return }
-        let baseline = await model.keychain.entryModificationDate(for: account)
-        let startFacts = await self.baseline(for: account)
+    /// Vrai tant que la tentative `id` est celle en cours et n'a pas été annulée.
+    private func owns(_ id: UUID) -> Bool {
+        attempt == id && !Task.isCancelled
+    }
+
+    private func run(account: AccountConfig, isNew: Bool, attempt me: UUID) async {
+        guard let model, let email = account.email else { return }
+        let slotDir = account.privateSlotDir(appSupport: model.appSupport)
+        guard PrivateSlot.isPrivate(slotDir, appSupport: model.appSupport) else {
+            fail("Emplacement privé invalide.")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(atPath: slotDir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            fail("Création de l'emplacement privé impossible : \(error.localizedDescription)")
+            return
+        }
+        phase = .starting
+        let lastSeen = await model.keychain.privateModificationDate(slotDir: slotDir)
+        let baseline = Self.read(await model.keychain.readPrivate(slotDir: slotDir))
+        let startFacts: LoginBaseline
+        switch baseline {
+        case .facts(let facts): startFacts = .known(facts)
+        case .absent: startFacts = .absent
+        case .failed: startFacts = .unknown
+        }
         let loginStarted = Date()
-        // Annulé pendant les lectures : ne rien lancer, une autre tentative a pu démarrer.
-        if Task.isCancelled { return }
+        guard owns(me) else { return }
 
         let shell: LoginShell
         do {
             shell = try await LoginShell.resolve()
         } catch {
-            // Annulé pendant la résolution : la phase appartient peut-être à une autre tentative.
-            if Task.isCancelled { return }
+            guard owns(me) else { return }
             fail("claude introuvable dans le PATH du shell de login : \(error.localizedDescription)")
             return
         }
-        if Task.isCancelled { return }
-
-        var arguments = ["-u", "CLAUDE_CODE_OAUTH_TOKEN"]
-        if account.storage == .configDir { arguments += ["-u", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] }
-        arguments += ["\(account.environmentKey)=\(account.dir)", shell.claudePath, "auth", "login", "--claudeai"]
+        guard owns(me) else { return }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = arguments
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = shell.path
-        process.environment = environment
-        process.currentDirectoryURL = URL(fileURLWithPath: account.dir)
+        process.executableURL = URL(fileURLWithPath: shell.claudePath)
+        process.arguments = PrivateSlot.loginArguments(email: email)
+        process.environment = PrivateSlot.environment(base: ProcessInfo.processInfo.environment, dir: slotDir, path: shell.path)
+        process.currentDirectoryURL = URL(fileURLWithPath: slotDir)
         // Entrée gardée ouverte : `claude` ne doit pas lire une fin de fichier et s'arrêter.
         process.standardInput = Pipe()
         let pipe = Pipe()
@@ -187,14 +206,23 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         let started = Date()
         phase = .waiting(since: started)
 
-        var watch = LoginWatch(baseline: startFacts, startedAt: loginStarted, lastSeen: baseline)
-        while !Task.isCancelled {
+        var watch = LoginWatch(baseline: startFacts, startedAt: loginStarted, lastSeen: lastSeen)
+        while owns(me) {
             try? await Task.sleep(nanoseconds: UInt64(Self.pollInterval * 1_000_000_000))
-            if Task.isCancelled { return }
-            if await judgeChange(account: account, isNew: isNew, watch: &watch) { return }
-            if !process.isRunning {
+            guard owns(me) else { return }
+            var outcome = await changed(slotDir: slotDir, watch: &watch)
+            if outcome == .pending, !process.isRunning {
                 // Dernière chance : l'entrée a pu être écrite juste avant la sortie.
-                if await judgeChange(account: account, isNew: isNew, watch: &watch) { return }
+                outcome = await changed(slotDir: slotDir, watch: &watch)
+            }
+            guard owns(me) else { return }
+            if outcome != .pending {
+                let finished = await verify(account: account, email: email, slotDir: slotDir, isNew: isNew,
+                                            outcome: outcome, attempt: me)
+                if finished || !process.isRunning { return }
+                continue
+            }
+            if !process.isRunning {
                 let detail = buffer.tail(lines: 3)
                 fail("claude auth login s'est arrêté (code \(process.terminationStatus)) sans écrire de login utilisable."
                      + (detail.isEmpty ? "" : "\n\(detail)"))
@@ -208,87 +236,107 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    /// Juge un changement de l'entrée trousseau ; vrai si le flux est terminé.
-    private func judgeChange(account: AccountConfig, isNew: Bool, watch: inout LoginWatch) async -> Bool {
-        guard let model else { return false }
-        let modified = await model.keychain.entryModificationDate(for: account)
-        // Annulé pendant une lecture : `run` sort sans rien finaliser, le processus et la phase
-        // appartiennent peut-être déjà à une nouvelle tentative.
-        if Task.isCancelled { return true }
-        guard watch.isNew(modified) else { return false }
-        let read = Self.read(await model.keychain.read(account: account, allowUI: false))
-        if Task.isCancelled { return true }
-        let outcome = watch.record(modifiedAt: modified, read: read)
-        if LoginCompletion.registersAccount(outcome: outcome, isNew: isNew) {
-            createdDir = nil
-            model.registerManaged(name: account.name, slug: account.slug)
-        }
-        switch outcome {
-        case .pending:
+    /// Verdict d'un changement de l'emplacement privé (trousseau ou fichier de repli).
+    private func changed(slotDir: String, watch: inout LoginWatch) async -> LoginOutcome {
+        guard let model else { return .pending }
+        let modified = await model.keychain.privateModificationDate(slotDir: slotDir)
+        guard watch.isNew(modified) else { return .pending }
+        let read = Self.read(await model.keychain.readPrivate(slotDir: slotDir))
+        return watch.record(modifiedAt: modified, read: read)
+    }
+
+    /// Profil de l'emplacement privé : l'e-mail doit être celui du compte. Seul un vrai login
+    /// (`provesLogin`) est annoncé « connecté » ; un renouvellement au démarrage de `claude`
+    /// n'est qu'une connexion déjà valide, et un refus sur un simple renouvellement laisse le
+    /// login en cours continuer. Renvoie vrai quand le flux est terminé.
+    private func verify(account: AccountConfig, email: String, slotDir: String, isNew: Bool,
+                        outcome: LoginOutcome, attempt me: UUID) async -> Bool {
+        guard let model else { return true }
+        let previous = phase
+        phase = .verifying
+        let read = await model.keychain.readPrivate(slotDir: slotDir)
+        guard owns(me) else { return true }
+        guard case .success(let credentials) = read else {
+            phase = previous
             return false
-        case .loggedIn:
-            updatedOnly = false
-            succeed(account: account, isNew: isNew)
+        }
+        let fetched = await ProfileClient().fetch(token: credentials.accessToken)
+        guard owns(me) else { return true }
+        switch fetched {
+        case .failure(let error):
+            stopLoginProcess()
+            // Nouveau compte : l'emplacement authentifié n'appartient à rien, il est refermé.
+            // Compte existant : rien n'est retiré pour une erreur passagère.
+            var note = ""
+            if isNew {
+                let cleared = await closeSlot(slotDir, isNew: true)
+                guard owns(me) else { return true }
+                note = cleared ? "" : " La déconnexion de l'emplacement privé sera refaite au prochain lancement."
+            }
+            fail("Vérification du profil impossible : \(AccountError(error).message). Réessayez." + note)
             return true
-        case .updated:
-            // Entrée de départ illisible : on ne prétend pas à une reconnexion.
-            updatedOnly = true
-            succeed(account: account, isNew: isNew)
-            return true
-        case .renewedOnly:
-            renewed(account: account, isNew: isNew)
-            return true
+        case .success(let profile):
+            switch IdentityCheck.verify(expected: email, profile: profile) {
+            case .refused(let actual):
+                if outcome == .renewedOnly {
+                    // `claude` a seulement renouvelé l'ancien login : le login demandé est encore
+                    // en cours dans le navigateur.
+                    phase = previous
+                    return false
+                }
+                stopLoginProcess()
+                let cleared = await closeSlot(slotDir, isNew: isNew)
+                guard owns(me) else { return true }
+                model.identityRefused(account.id, actual: actual)
+                fail(IdentityCheck.refusalMessage(expected: email, actual: actual, cleared: cleared))
+                return true
+            case .verified(let profile):
+                stopLoginProcess()
+                model.loginVerified(account, profile: profile, isNew: isNew)
+                let text: String
+                switch outcome {
+                case .renewedOnly: text = "Connexion déjà valide (jeton renouvelé) : \(profile.email)."
+                case .updated: text = "Identifiants mis à jour et vérifiés : \(profile.email)."
+                default: text = "Connecté et vérifié : \(profile.email)."
+                }
+                phase = .succeeded(text)
+                if outcome.provesLogin {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        if case .succeeded = self?.phase { self?.close() }
+                    }
+                }
+                return true
+            }
         }
     }
 
-    /// Entrée au lancement : absente, connue, ou inconnue si la lecture échoue (deux essais,
-    /// puis les derniers faits non secrets vus par le modèle, s'il en a).
-    private func baseline(for account: AccountConfig) async -> LoginBaseline {
-        guard let model else { return .unknown }
-        for attempt in 0..<2 {
-            switch Self.read(await model.keychain.read(account: account, allowUI: false)) {
-            case .facts(let facts): return .known(facts)
-            case .absent: return .absent
-            case .failed:
-                if attempt == 0 { try? await Task.sleep(nanoseconds: 500_000_000) }
-            }
+    /// `claude auth logout` dans l'emplacement privé (le sérialiseur est déjà pris par le login).
+    /// Vrai seulement si `claude` a confirmé ; un nouveau compte voit alors son dossier retiré.
+    private func closeSlot(_ slotDir: String, isNew: Bool) async -> Bool {
+        guard let model else { return false }
+        let result = await model.refresher.logout(slotDir: slotDir)
+        if case .success(.abandoned(let pid)) = result { await DelegatedRefresher.waitForExit(pid) }
+        guard case .success(.exited(0)) = result else { return false }
+        if isNew { try? FileManager.default.removeItem(atPath: slotDir) }
+        return true
+    }
+
+    /// `claude auth login` finit seul après le login ; sinon il est arrêté (SIGTERM) au bout de 5 s.
+    private func stopLoginProcess() {
+        let process = self.process
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            if process?.isRunning == true { process?.terminate() }
         }
-        if let state = model.states[account.id], state.tokenExpiresAt != nil {
-            return .known(CredentialFacts(hasRefreshToken: state.tokenHasRefresh, expiresAt: state.tokenExpiresAt))
-        }
-        return .unknown
+        (self.process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        self.process = nil
     }
 
     private static func read(_ result: Result<OAuthCredentials, AccountError>) -> CredentialRead {
         switch result {
         case .success(let credentials): return .facts(CredentialFacts(credentials))
         case .failure(.credentialsNotFound): return .absent
+        case .failure(.loginRequired): return .facts(CredentialFacts(hasRefreshToken: false, expiresAt: nil))
         case .failure: return .failed
-        }
-    }
-
-    /// Le jeton était encore valide et `claude` l'a seulement renouvelé : on le dit, sans
-    /// prétendre à une reconnexion, et le navigateur ouvert pour rien est abandonné.
-    private func renewed(account: AccountConfig, isNew: Bool) {
-        terminateProcess()
-        // Un nouveau compte est déjà enregistré (et lu) par `judgeChange`.
-        if !isNew { model?.pollNow(account.id) }
-        phase = .renewed
-    }
-
-    private func succeed(account: AccountConfig, isNew: Bool) {
-        createdDir = nil
-        // Un nouveau compte est déjà enregistré (et lu) par `judgeChange`.
-        if !isNew { model?.pollNow(account.id) }
-        phase = .succeeded
-        // `claude` finit seul après le login ; sinon il est arrêté au bout de 5 s.
-        let process = self.process
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            if process?.isRunning == true { process?.terminate() }
-        }
-        self.process = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            if self?.phase == .succeeded { self?.close() }
         }
     }
 
@@ -368,40 +416,39 @@ struct LoginShell: Sendable {
     }
 }
 
-/// Feuille d'ajout / de reconnexion.
+/// Feuille « Connecter » : e-mail du compte, puis connexion dans l'emplacement privé.
 struct LoginView: View {
     @ObservedObject var controller: LoginController
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(controller.target == nil ? "Ajouter un compte" : "Reconnecter « \(controller.target!.name) »")
+            Text(controller.title)
                 .font(.system(size: 15, weight: .semibold))
             switch controller.phase {
             case .naming:
-                Text("Le compte aura son propre dossier d'identifiants dans ~/.claude-usage ; réglages, plugins et historique restent dans ~/.claude.")
+                Text("QuotaBar a sa propre connexion Claude pour ce compte, séparée de vos sessions de travail. "
+                     + "Le navigateur s'ouvre sur cet e-mail : autorisez, et l'identité est vérifiée.")
                     .font(.system(size: 12)).foregroundStyle(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
-                TextField("Nom du compte (ex. Pro 200, Perso 20)", text: $controller.name)
+                TextField("E-mail du compte Claude (ex. user@example.com)", text: $controller.email)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { controller.start() }
                 HStack {
                     Spacer()
                     Button("Annuler") { controller.close() }
-                    Button("Créer et se connecter") { controller.start() }
+                    Button("Connecter") { controller.start() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(controller.name.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(!EmailIdentity.isPlausible(controller.email))
                 }
-            case .starting, .waiting:
+            case .queued, .starting, .waiting, .verifying:
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
-                    Text("Connexion en cours dans le navigateur…").font(.system(size: 13))
+                    Text(progressText).font(.system(size: 13))
                 }
-                Text(controller.dirShown.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
                 if case .waiting(let since) = controller.phase {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         let left = max(0, LoginController.maxWait - context.date.timeIntervalSince(since))
-                        Text("Attente de l'entrée trousseau, encore \(RelativeText.duration(left)) au plus.")
+                        Text("Attente de l'autorisation, encore \(RelativeText.duration(left)) au plus.")
                             .font(.system(size: 11)).foregroundStyle(Palette.muted)
                     }
                 }
@@ -410,11 +457,8 @@ struct LoginView: View {
                     Button("Annuler") { controller.cancel() }
                         .keyboardShortcut(.cancelAction)
                 }
-            case .succeeded:
-                Label(controller.updatedOnly ? "Identifiants mis à jour. Lecture des quotas…" : "Connecté. Lecture des quotas…", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(Palette.green)
-            case .renewed:
-                Label("Jeton renouvelé, pas besoin de reconnexion.", systemImage: "arrow.clockwise.circle.fill")
+            case .succeeded(let text):
+                Label(text, systemImage: "checkmark.circle.fill")
                     .foregroundStyle(Palette.green)
                 HStack {
                     Spacer()
@@ -436,9 +480,17 @@ struct LoginView: View {
         }
         .padding(20)
         .padding(.top, 8)
-        .frame(width: 420)
+        .frame(width: 440)
         .foregroundStyle(Palette.text)
         .background(Palette.background)
+    }
+
+    private var progressText: String {
+        switch controller.phase {
+        case .queued: return "En attente d'un renouvellement en cours…"
+        case .verifying: return "Vérification de l'identité…"
+        default: return "Connexion en cours dans le navigateur…"
+        }
     }
 }
 #endif

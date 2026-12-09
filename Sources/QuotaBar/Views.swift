@@ -88,7 +88,7 @@ enum MenuBarImage {
 
     static func make(model: AccountsModel, now: Date) -> NSImage {
         let account = model.menuBarAccount
-        let snapshot = account.flatMap { model.states[$0.id]?.lastGood }
+        let snapshot = account.flatMap { model.snapshot(for: $0.id) }
         let tones = MenuBarSelection.tones(snapshot, now: now)
         let colors = tones.map { $0.map(Palette.nsTone) ?? NSColor.systemGray.withAlphaComponent(0.7) }
         let width = CGFloat(colors.count) * diameter + CGFloat(max(0, colors.count - 1)) * gap
@@ -109,12 +109,12 @@ enum MenuBarImage {
     /// « Pro 200 : session 72 %, semaine 61 % » pour VoiceOver et l'infobulle.
     static func description(account: AccountConfig?, snapshot: UsageSnapshot?) -> String {
         guard let account else { return "Quotas Claude : aucun compte" }
-        guard let snapshot, !snapshot.isEmpty else { return "\(account.name) : pas de données" }
+        guard let snapshot, !snapshot.isEmpty else { return "\(account.label) : pas de données" }
         let parts = snapshot.windows.map { window -> String in
             let label = window.kind == .session ? "session" : window.kind == .weekly ? "semaine" : "semaine \(window.label)"
             return "\(label) \(Int(window.percent.rounded())) %"
         }
-        return "\(account.name) : " + parts.joined(separator: ", ")
+        return "\(account.label) : " + parts.joined(separator: ", ")
     }
 }
 
@@ -160,6 +160,11 @@ struct MenuContent: View {
             }
 
             VStack(alignment: .leading, spacing: Self.spacing) {
+                if let mismatch = model.activeMismatch {
+                    Label(mismatch, systemImage: "person.crop.circle.badge.exclamationmark")
+                        .font(.system(size: 11)).foregroundStyle(Palette.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let error = model.switchError ?? model.lastStoreError {
                     Text(error).font(.system(size: 11)).foregroundStyle(Palette.red)
                         .fixedSize(horizontal: false, vertical: true)
@@ -194,7 +199,7 @@ struct MenuContent: View {
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Aucun compte suivi").font(.system(size: 15, weight: .semibold))
-            Text("Ajoutez un compte : un dossier ~/.claude-usage/<nom> est créé et le navigateur s'ouvre pour la connexion.")
+            Text("Ajoutez un compte par son e-mail : QuotaBar ouvre sa propre connexion Claude, séparée de vos sessions.")
                 .font(.system(size: 12)).foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -415,7 +420,7 @@ struct RowsScroller: View {
     private func dots() -> [PaginationDots.Dot] {
         rows.map { account in
             let color = model.urgency(account.id, now: now).map { Palette.tone($0.tone) } ?? Palette.muted
-            return PaginationDots.Dot(id: account.id, name: account.name, color: color)
+            return PaginationDots.Dot(id: account.id, name: account.label, color: color)
         }
     }
 }
@@ -570,7 +575,7 @@ struct AccountCard: View {
             }
             HStack(alignment: .center, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(account.name)
+                    Text(account.label)
                         .font(.system(size: 20, weight: .bold))
                         .lineLimit(1).truncationMode(.tail)
                     if let plan = PlanText.make(state) { PlanBadge(text: plan) }
@@ -624,7 +629,7 @@ struct AccountRow: View {
             if inside { model.hoverEnter(account.id) } else { model.hoverExit(account.id) }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(account.name)
+        .accessibilityLabel(account.label)
     }
 
     private func header(_ urgency: AccountUrgency?) -> some View {
@@ -633,12 +638,12 @@ struct AccountRow: View {
             Circle().fill(color).frame(width: 8, height: 8)
             // Même police et même badge dans les deux états : rien ne se recompose dans l'en-tête
             // pendant l'animation, seule la mini-barre s'efface.
-            Text(account.name)
+            Text(account.label)
                 .font(.system(size: 13, weight: .medium))
                 .lineLimit(1).truncationMode(.tail)
                 .layoutPriority(1)
             if let plan = PlanText.make(state) { PlanBadge(text: plan) }
-            if state?.lastError != nil, state?.refresh.inProgress != true {
+            if state?.refresh.inProgress != true, state?.lastError != nil || model.connectionState(account.id) != .connected {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Palette.orange)
             }
             Spacer(minLength: 8)
@@ -731,15 +736,24 @@ struct AccountDetails: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: BarTokens.windowSpacing) {
-            if let snapshot = state?.lastGood {
+            connectionRow
+            if let snapshot = model.snapshot(for: account.id) {
+                if state?.snapshotSource == .yearToken {
+                    Text("Jeton d'un an : détail par modèle indisponible")
+                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        .help("Le jeton d'un an ne donne que la session 5 h et la semaine, sans identité vérifiable.")
+                }
                 if snapshot.isEmpty {
                     Text("Aucun quota renvoyé par l'API pour ce forfait").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
                 ForEach(Array(BarList.bars(snapshot).enumerated()), id: \.offset) { _, row in
                     WindowBarView(bar: row, now: now, deltaVersusActive: delta(for: row.window))
                 }
-            } else if state?.lastError == nil, state?.refresh.inProgress != true {
+            } else if state?.lastError == nil, state?.refresh.inProgress != true, model.connectionState(account.id) == .connected {
                 Text("Lecture en cours…").font(.system(size: 11)).foregroundStyle(Palette.muted)
+            }
+            if let expiry = expiryText {
+                Text(expiry.text).font(.system(size: 10)).foregroundStyle(expiry.warn ? Palette.orange : Palette.muted)
             }
             // Pendant un renouvellement, état discret à la place de l'erreur : le dernier bon
             // instantané reste affiché au-dessus.
@@ -751,13 +765,47 @@ struct AccountDetails: View {
         }
     }
 
+    /// « Connecter » / « Reconnecter » quand la connexion privée manque ou est morte.
+    @ViewBuilder
+    private var connectionRow: some View {
+        let connection = model.connectionState(account.id)
+        if let message = connection.message, let title = connection.buttonTitle {
+            HStack(spacing: 6) {
+                Image(systemName: "person.crop.circle.badge.exclamationmark").foregroundStyle(Palette.orange).font(.system(size: 11))
+                Text(message).font(.system(size: 11)).lineLimit(compact ? 1 : 2).truncationMode(.tail)
+                Spacer(minLength: 4)
+                Button(title) { model.presentConnect(account.id) }
+                    .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
+            }
+            .help(message)
+        }
+    }
+
+    /// Fin de la connexion privée, avec avertissement 7 jours avant.
+    private var expiryText: (text: String, warn: Bool)? {
+        guard model.connectionState(account.id) == .connected else { return nil }
+        switch LoginExpiry.evaluate(state?.loginExpiresAt, now: now) {
+        case .unknown: return nil
+        case .ok(let date): return ("Connexion privée jusqu'au \(Self.day(date))", false)
+        case .soon(let date): return ("Connexion privée jusqu'au \(Self.day(date)) : reconnecter bientôt", true)
+        case .expired: return ("Connexion privée expirée : reconnecter", true)
+        }
+    }
+
+    private static func day(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "fr_FR")
+        formatter.dateFormat = "d MMMM yyyy"
+        return formatter.string(from: date)
+    }
+
     private var refreshingRow: some View {
         HStack(spacing: 6) {
             ProgressView().controlSize(.mini)
             Text("Renouvellement du jeton…").font(.system(size: 11)).foregroundStyle(Palette.muted)
         }
         .frame(height: 16)
-        .help("claude renouvelle le jeton de ce compte en arrière-plan, sans navigateur")
+        .help("claude renouvelle le jeton privé de ce compte en arrière-plan, sans navigateur")
     }
 
     /// Erreur sur une seule ligne tronquée, le détail en infobulle.
@@ -781,8 +829,8 @@ struct AccountDetails: View {
     @ViewBuilder
     private func action(for error: AccountError) -> some View {
         switch error {
-        case _ where ReconnectRule.shouldOffer(error):
-            Button("Reconnecter") { model.presentReconnect(account.id) }
+        case _ where ReconnectRule.shouldOffer(error) && model.connectionState(account.id) == .connected:
+            Button("Reconnecter") { model.presentConnect(account.id) }
                 .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
         case .keychainInteractionRequired, .keychainDenied:
             Button("Autoriser l'accès") { model.authorizeKeychain(for: account.id) }
@@ -809,7 +857,7 @@ struct AccountDetails: View {
 
     /// Écart en points avec la même fenêtre du compte de référence.
     private func delta(for window: QuotaWindow) -> Double? {
-        guard let reference, let snapshot = model.states[reference.id]?.lastGood else { return nil }
+        guard let reference, let snapshot = model.snapshot(for: reference.id) else { return nil }
         let match: QuotaWindow?
         switch window.kind {
         case .session: match = snapshot.session
@@ -850,10 +898,9 @@ enum PlanText {
 enum AccountMenu {
     static func make(model: AccountsModel, id: UUID) -> NSMenu {
         let menu = NSMenu()
-        if ReconnectRule.shouldOffer(model.states[id]?.lastError) {
-            menu.addItem(ClosureMenuItem("Reconnecter…") { model.presentReconnect(id) })
-        }
-        menu.addItem(ClosureMenuItem("Renommer…") { model.presentRename(id) })
+        let connection = model.connectionState(id)
+        menu.addItem(ClosureMenuItem(connection == .needsConnect ? "Connecter…" : "Reconnecter…") { model.presentConnect(id) })
+        menu.addItem(ClosureMenuItem("Modifier l'e-mail…") { model.presentEditEmail(id) })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("Retirer…") { model.presentRemove(id) })
         return menu

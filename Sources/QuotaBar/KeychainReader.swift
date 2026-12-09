@@ -3,7 +3,9 @@ import Foundation
 import QuotaCore
 import Security
 
-/// Lecture SEULE des identifiants que Claude Code range pour un compte.
+/// Lecture SEULE des identifiants que Claude Code range pour un compte : l'emplacement privé de
+/// l'app (usage), l'emplacement de session nommé par `active` (profil seulement, P4), et le jeton
+/// d'un an rangé dans l'élément propre à l'app.
 ///
 /// Claude Code écrit son entrée avec `/usr/bin/security` : l'outil figure donc dans l'ACL de
 /// l'entrée, et la relire avec `security find-generic-password -w` ne déclenche aucune invite,
@@ -29,6 +31,78 @@ actor KeychainReader {
         newestService(services: account.keychainServices(home: home))?.date
     }
 
+    /// Date de modification d'une entrée précise, nil si elle n'existe pas.
+    func modificationDate(service: String) -> Date? {
+        newestService(services: [service])?.date
+    }
+
+    /// Identifiants de l'emplacement privé d'un compte (jamais d'un emplacement de session). Si
+    /// le trousseau refuse l'écriture, Claude Code range le login dans
+    /// `<CLAUDE_CONFIG_DIR>/.credentials.json` : ce fichier de l'emplacement privé sert de repli.
+    func readPrivate(slotDir: String, allowUI: Bool = false) -> Result<OAuthCredentials, AccountError> {
+        let keychain = readService(PrivateSlot.service(forDir: slotDir), allowUI: allowUI)
+        if case .failure(.credentialsNotFound) = keychain,
+           let data = try? Data(contentsOf: privateCredentialsFile(slotDir)) {
+            return decode(data)
+        }
+        return keychain
+    }
+
+    /// Date de la dernière écriture d'un login dans l'emplacement privé : entrée trousseau ou
+    /// fichier de repli, la plus récente.
+    func privateModificationDate(slotDir: String) -> Date? {
+        let keychain = modificationDate(service: PrivateSlot.service(forDir: slotDir))
+        let attributes = try? FileManager.default.attributesOfItem(atPath: privateCredentialsFile(slotDir).path)
+        let file = attributes?[.modificationDate] as? Date
+        switch (keychain, file) {
+        case let (k?, f?): return max(k, f)
+        default: return keychain ?? file
+        }
+    }
+
+    private func privateCredentialsFile(_ slotDir: String) -> URL {
+        URL(fileURLWithPath: slotDir).appendingPathComponent(".credentials.json")
+    }
+
+    /// Lecture d'une entrée précise : `security`, puis Security.framework, silencieux sauf geste.
+    func readService(_ service: String, allowUI: Bool) -> Result<OAuthCredentials, AccountError> {
+        guard newestService(services: [service]) != nil else { return .failure(.credentialsNotFound) }
+        switch readWithTool(service: service, account: user) {
+        case .success(let data):
+            return decode(data)
+        case .failure(.credentialsNotFound):
+            return .failure(.credentialsNotFound)
+        case .failure:
+            switch readWithFramework(service: service, account: user, allowUI: allowUI) {
+            case .success(let data): return decode(data)
+            case .failure(let error): return .failure(error)
+            }
+        }
+    }
+
+    /// Jeton d'un an du compte (élément de l'app, compte = e-mail), nil s'il n'y en a pas. La
+    /// valeur n'est jamais journalisée.
+    func readYearToken(email: String) -> String? {
+        let service = YearToken.keychainService
+        let data: Data?
+        switch readWithTool(service: service, account: email) {
+        case .success(let value): data = value
+        case .failure(.credentialsNotFound): data = nil
+        case .failure:
+            if case .success(let value) = readWithFramework(service: service, account: email, allowUI: false) {
+                data = value
+            } else {
+                data = nil
+            }
+        }
+        return data.flatMap { String(data: $0, encoding: .utf8) }.flatMap(YearToken.sanitize)
+    }
+
+    /// Vrai si un jeton d'un an est rangé pour cet e-mail (attributs seulement, sans invite).
+    func hasYearToken(email: String) -> Bool {
+        newestService(services: [YearToken.keychainService], account: email) != nil
+    }
+
     /// Vrai si une entrée trousseau existe pour ce dossier importé, ou un `.credentials.json`.
     func hasCredentials(configDir: String) -> Bool {
         if newestService(services: KeychainNaming.candidateServices(forConfigDir: configDir, home: home)) != nil { return true }
@@ -39,7 +113,7 @@ actor KeychainReader {
     /// et seulement si `security` a échoué.
     func read(account: AccountConfig, allowUI: Bool) -> Result<OAuthCredentials, AccountError> {
         if let service = newestService(services: account.keychainServices(home: home))?.service {
-            switch readWithTool(service: service) {
+            switch readWithTool(service: service, account: user) {
             case .success(let data):
                 return decode(data)
             case .failure(.credentialsNotFound):
@@ -47,7 +121,7 @@ actor KeychainReader {
             case .failure:
                 // `security` en échec (délai, code inattendu) : repli Security.framework,
                 // silencieux sauf geste explicite.
-                switch readWithFramework(service: service, allowUI: allowUI) {
+                switch readWithFramework(service: service, account: user, allowUI: allowUI) {
                 case .success(let data): return decode(data)
                 case .failure(.credentialsNotFound): break
                 case .failure(let error): return .failure(error)
@@ -62,11 +136,11 @@ actor KeychainReader {
 
     // MARK: - /usr/bin/security
 
-    /// `security find-generic-password -a <user> -s <service> -w`, 5 s au plus.
-    private func readWithTool(service: String) -> Result<Data, AccountError> {
+    /// `security find-generic-password -a <compte> -s <service> -w`, 5 s au plus.
+    private func readWithTool(service: String, account: String) -> Result<Data, AccountError> {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.securityTool)
-        process.arguments = ["find-generic-password", "-a", user, "-s", service, "-w"]
+        process.arguments = ["find-generic-password", "-a", account, "-s", service, "-w"]
         let stdout = Pipe()
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
@@ -119,20 +193,21 @@ actor KeychainReader {
         do {
             return .success(try OAuthCredentialsDecoder.decode(data))
         } catch let error as CredentialsDecodingError {
-            return .failure(.credentialsInvalid(error.description))
+            // Jeton vide : login mort, « reconnexion requise » avec le bouton.
+            return .failure(error.accountError)
         } catch {
             return .failure(.credentialsInvalid("format inconnu"))
         }
     }
 
     /// Parmi les services candidats, celui dont l'entrée a été modifiée le plus récemment.
-    private func newestService(services: [String]) -> (service: String, date: Date)? {
+    private func newestService(services: [String], account: String? = nil) -> (service: String, date: Date)? {
         var best: (service: String, date: Date)?
         for service in services {
             let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: service,
-                kSecAttrAccount as String: user,
+                kSecAttrAccount as String: account ?? user,
                 kSecMatchLimit as String: kSecMatchLimitOne,
                 kSecReturnAttributes as String: true,
             ]
@@ -146,11 +221,11 @@ actor KeychainReader {
     }
 
     /// Repli quand `security` échoue : Security.framework, sans invite sauf geste explicite.
-    private func readWithFramework(service: String, allowUI: Bool) -> Result<Data, AccountError> {
+    private func readWithFramework(service: String, account: String, allowUI: Bool) -> Result<Data, AccountError> {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: user,
+            kSecAttrAccount as String: account,
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecReturnData as String: true,
         ]
