@@ -16,6 +16,8 @@ import SwiftUI
 final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     enum Phase: Equatable {
         case naming
+        /// Nouveau compte : recherche d'un jeton d'un an dans 1Password avant le login privé.
+        case searchingVault
         /// En attente du sérialiseur (un renouvellement tourne).
         case queued
         case starting
@@ -43,7 +45,7 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
 
     var isBusy: Bool {
         switch phase {
-        case .queued, .starting, .waiting, .verifying: return true
+        case .searchingVault, .queued, .starting, .waiting, .verifying: return true
         default: return false
         }
     }
@@ -112,13 +114,29 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         } else {
             account = model.newAccount(email: trimmed)
         }
-        phase = .queued
-        output = OutputBuffer()
         let isNew = target == nil
+        phase = isNew ? .searchingVault : .queued
+        output = OutputBuffer()
         let me = UUID()
         attempt = me
         waiter = Task { [weak self] in
             guard let self else { return }
+            // Nouveau compte : un jeton d'un an dans 1Password suffit à afficher les quotas tout de
+            // suite ; sinon (aucun élément, `op` absent ou en échec) le login privé part, une fois.
+            if isNew {
+                let lookup = await model.lookupOnePassword(emails: [trimmed])
+                guard self.owns(me) else { return }
+                if case .importToken(let secret) = OnePasswordRules.planForNewAccount(email: trimmed, lookup: lookup),
+                   model.addAccount(account, onePasswordToken: secret) {
+                    self.phase = .succeeded("Jeton 1Password importé pour \(trimmed) : 5 h et semaine, identité non vérifiée. "
+                                            + "« Connecter » ajoute le détail par modèle.")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        if case .succeeded = self?.phase { self?.close() }
+                    }
+                    return
+                }
+                self.phase = .queued
+            }
             await model.serializer.acquire()
             defer { model.serializer.release() }
             guard self.owns(me) else { return }
@@ -394,10 +412,27 @@ struct LoginShell: Sendable {
         try await Task.detached { try resolveBlocking() }.value
     }
 
+    /// PATH du shell de login seul, sans exiger `claude` (recherche d'`op`). nil en cas d'échec.
+    static func loginPath() async -> String? {
+        await Task.detached { () -> String? in
+            guard let lines = try? runLoginShell("printf '%s\\n' \"$PATH\""), let path = lines.last, path.contains("/") else {
+                return nil
+            }
+            return path
+        }.value
+    }
+
     private static func resolveBlocking() throws -> LoginShell {
+        let lines = try runLoginShell("command -v claude; printf '%s\\n' \"$PATH\"")
+        guard lines.count >= 2, lines[0].hasPrefix("/") else { throw ResolveError.notFound }
+        return LoginShell(claudePath: lines[0], path: lines[lines.count - 1])
+    }
+
+    /// `zsh -lc <script>`, sortie découpée en lignes ; 10 s au plus.
+    private static func runLoginShell(_ script: String) throws -> [String] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", "command -v claude; printf '%s\\n' \"$PATH\""]
+        process.arguments = ["-lc", script]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -410,9 +445,7 @@ struct LoginShell: Sendable {
             throw ResolveError.timeout
         }
         let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let lines = text.split(whereSeparator: \.isNewline).map(String.init)
-        guard lines.count >= 2, lines[0].hasPrefix("/") else { throw ResolveError.notFound }
-        return LoginShell(claudePath: lines[0], path: lines[lines.count - 1])
+        return text.split(whereSeparator: \.isNewline).map(String.init)
     }
 }
 
@@ -426,8 +459,12 @@ struct LoginView: View {
                 .font(.system(size: 15, weight: .semibold))
             switch controller.phase {
             case .naming:
-                Text("QuotaBar a sa propre connexion Claude pour ce compte, séparée de vos sessions de travail. "
-                     + "Le navigateur s'ouvre sur cet e-mail : autorisez, et l'identité est vérifiée.")
+                Text(controller.target == nil
+                     ? "Un jeton d'un an rangé dans 1Password (tag « quotabar ») est importé s'il existe. Sinon, "
+                       + "QuotaBar crée sa propre connexion Claude : le navigateur s'ouvre sur cet e-mail, autorisez, "
+                       + "et l'identité est vérifiée."
+                     : "QuotaBar a sa propre connexion Claude pour ce compte, séparée de vos sessions de travail. "
+                       + "Le navigateur s'ouvre sur cet e-mail : autorisez, et l'identité est vérifiée.")
                     .font(.system(size: 12)).foregroundStyle(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 TextField("E-mail du compte Claude (ex. user@example.com)", text: $controller.email)
@@ -440,7 +477,7 @@ struct LoginView: View {
                         .keyboardShortcut(.defaultAction)
                         .disabled(!EmailIdentity.isPlausible(controller.email))
                 }
-            case .queued, .starting, .waiting, .verifying:
+            case .searchingVault, .queued, .starting, .waiting, .verifying:
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text(progressText).font(.system(size: 13))
@@ -487,6 +524,7 @@ struct LoginView: View {
 
     private var progressText: String {
         switch controller.phase {
+        case .searchingVault: return "Recherche d'un jeton dans 1Password (approuvez la demande si elle s'affiche)…"
         case .queued: return "En attente d'un renouvellement en cours…"
         case .verifying: return "Vérification de l'identité…"
         default: return "Connexion en cours dans le navigateur…"

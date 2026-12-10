@@ -102,6 +102,14 @@ struct SettingsSection: View {
                     }
                     Text("Filet : 5 h et semaine seulement, sans détail par modèle.")
                         .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    Button(selected == nil ? "Importer depuis 1Password (tous les comptes)" : "Importer depuis 1Password") {
+                        model.importFromOnePassword(selected.map { [$0] } ?? accounts.map(\.id))
+                    }
+                    .buttonStyle(GlassButtonStyle(fill: Palette.accent.opacity(0.18)))
+                    .font(.system(size: 12, weight: .medium))
+                    .disabled(model.onePasswordBusy)
+                    .help("Élément API Credential, tag « quotabar », champ email = e-mail du compte, jeton dans credential. "
+                          + "1Password peut demander une autorisation.")
                 }
                 if let message = model.yearTokenMessage {
                     Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)

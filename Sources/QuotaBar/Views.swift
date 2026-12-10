@@ -739,9 +739,15 @@ struct AccountDetails: View {
             connectionRow
             if let snapshot = model.snapshot(for: account.id) {
                 if state?.snapshotSource == .yearToken {
-                    Text("Jeton d'un an : détail par modèle indisponible")
+                    let viaVault = model.yearTokenFromOnePassword(account)
+                    Text(viaVault ? "Jeton 1Password, identité non vérifiée : détail par modèle indisponible"
+                                         : "Jeton d'un an, identité non vérifiée : détail par modèle indisponible")
                         .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                        .help("Le jeton d'un an ne donne que la session 5 h et la semaine, sans identité vérifiable.")
+                        .lineLimit(compact ? 1 : 2).truncationMode(.tail)
+                        .help(viaVault
+                              ? "Jeton d'un an importé de 1Password d'après le champ email de l'élément : il ne donne que "
+                                + "la session 5 h et la semaine, sans identité vérifiable."
+                              : "Le jeton d'un an ne donne que la session 5 h et la semaine, sans identité vérifiable.")
                 }
                 if snapshot.isEmpty {
                     Text("Aucun quota renvoyé par l'API pour ce forfait").font(.system(size: 11)).foregroundStyle(Palette.muted)
@@ -901,6 +907,10 @@ enum AccountMenu {
         let connection = model.connectionState(id)
         menu.addItem(ClosureMenuItem(connection == .needsConnect ? "Connecter…" : "Reconnecter…") { model.presentConnect(id) })
         menu.addItem(ClosureMenuItem("Modifier l'e-mail…") { model.presentEditEmail(id) })
+        if model.accounts.first(where: { $0.id == id })?.email != nil, !model.isDemo {
+            // Un passage déjà en cours n'est pas doublé : celui-ci attend son tour.
+            menu.addItem(ClosureMenuItem("Importer depuis 1Password") { model.importFromOnePassword([id]) })
+        }
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("Retirer…") { model.presentRemove(id) })
         return menu

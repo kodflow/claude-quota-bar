@@ -67,6 +67,18 @@ final class AccountsModel: ObservableObject {
     private var notified: Set<AlertKey>
     private var activeWatch: Task<Void, Never>?
 
+    // 1Password. `op` n'est appelé qu'à l'ajout d'un compte, une fois au lancement, sur geste
+    // explicite et après un 401 du jeton d'un an ; jamais dans la boucle de lecture.
+    /// Un seul passage `op` à la fois.
+    private let onePasswordSerializer = AsyncSerializer()
+    private var unauthorizedImports = UnauthorizedImportGuard()
+    /// E-mails (normalisés) dont le jeton d'un an vient de 1Password, affichés « identité non vérifiée ».
+    @Published private(set) var onePasswordEmails: Set<String>
+    /// E-mails (normalisés) cherchés sans succès : le lancement suivant ne redemande pas.
+    private var onePasswordMissing: Set<String>
+    /// Passage `op` en cours (autorisation 1Password peut-être en attente).
+    @Published private(set) var onePasswordBusy = false
+
     // Survol des lignes : délais d'entrée et de sortie, ordre figé tant que le pointeur est dedans.
     static let hoverEnterDelay: TimeInterval = 0.12
     static let hoverExitDelay: TimeInterval = 0.20
@@ -97,6 +109,8 @@ final class AccountsModel: ObservableObject {
         notificationsEnabled = defaults.bool(forKey: SettingsKey.notifyEnabled)
         notified = (defaults.data(forKey: SettingsKey.notifiedKeys))
             .flatMap { try? JSONDecoder().decode(Set<AlertKey>.self, from: $0) } ?? []
+        onePasswordEmails = Set(defaults.stringArray(forKey: SettingsKey.onePasswordEmails) ?? [])
+        onePasswordMissing = Set(defaults.stringArray(forKey: SettingsKey.onePasswordMissing) ?? [])
         self.home = home
         usageRoot = (home as NSString).appendingPathComponent(".claude-usage")
         activeFile = ActiveAccountFile(usageRoot: usageRoot)
@@ -133,6 +147,7 @@ final class AccountsModel: ObservableObject {
         restartAll()
         watchActiveFile()
         Task { await refreshDetected() }
+        Task { await startupOnePasswordImport() }
     }
 
     /// Veille et réveil : aucun renouvellement pendant la veille ni dans les 60 s après le
@@ -660,9 +675,20 @@ final class AccountsModel: ObservableObject {
         fallbackThrottle.record(account.id, at: now)
         switch await probeClient.fetch(token: token) {
         case .success(let snapshot):
+            unauthorizedImports.reset(account.id)
             state.recordSuccess(snapshot, at: now, boundTo: email, source: .yearToken)
         case .failure(let error):
             state.recordFailure(AccountError(error), at: now)
+            // Jeton d'un an refusé : 1Password en a peut-être un plus récent. Un seul passage `op`
+            // jusqu'à la prochaine lecture réussie ou au prochain jeton rangé.
+            if case .unauthorized = error, unauthorizedImports.shouldImport(account.id) {
+                let id = account.id
+                Task { [weak self] in
+                    guard let self else { return }
+                    let lookup = await self.lookupOnePassword(emails: [email])
+                    _ = await self.applyOnePassword(lookup, ids: [id], trigger: .unauthorized)
+                }
+            }
         }
     }
 
@@ -882,11 +908,181 @@ final class AccountsModel: ObservableObject {
         do {
             try YearTokenStore.store(pasted, email: email)
             yearTokenMessage = "Jeton d'un an rangé pour \(email)."
+            markYearToken(email: email, origin: .pasted)
+            unauthorizedImports.reset(id)
             fallbackThrottle.reset(id)
             pollNow(id)
         } catch {
             yearTokenMessage = "Rangement impossible : \(error.localizedDescription)"
         }
+    }
+
+    // MARK: - 1Password
+
+    /// Vrai si le jeton d'un an de ce compte vient de 1Password (identité non vérifiée).
+    func yearTokenFromOnePassword(_ account: AccountConfig) -> Bool {
+        account.email.map { onePasswordEmails.contains(EmailIdentity.normalize($0)) } ?? false
+    }
+
+    /// Un passage `op` pour ces e-mails, un seul à la fois, hors du thread principal (délai de
+    /// 60 s par appel, SIGTERM au-delà ; l'annulation de la tâche arrête `op`). Les e-mails sans
+    /// élément sont retenus pour ne pas redemander l'autorisation au lancement suivant. Démo :
+    /// aucun appel.
+    func lookupOnePassword(emails: [String]) async -> OnePasswordLookup {
+        guard !isDemo else { return .unavailable(.notInstalled) }
+        await onePasswordSerializer.acquire()
+        onePasswordBusy = true
+        let lookup = await Self.runOnePassword(emails: emails)
+        onePasswordBusy = false
+        onePasswordSerializer.release()
+        let missing = OnePasswordRules.updatedMissing(onePasswordMissing, lookup: lookup)
+        if missing != onePasswordMissing {
+            onePasswordMissing = missing
+            defaults.set(missing.sorted(), forKey: SettingsKey.onePasswordMissing)
+        }
+        return lookup
+    }
+
+    /// `op` : emplacements habituels, sinon PATH du shell de login. Absent : indisponible, sans
+    /// message bloquant.
+    nonisolated private static func runOnePassword(emails: [String]) async -> OnePasswordLookup {
+        let isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+        var environment = ProcessInfo.processInfo.environment
+        var executable = OnePassword.locate(loginPath: nil, isExecutable: isExecutable)
+        if executable == nil, let path = await LoginShell.loginPath() {
+            executable = OnePassword.locate(loginPath: path, isExecutable: isExecutable)
+            environment["PATH"] = path
+        }
+        guard let executable else { return .unavailable(.notInstalled) }
+        let importer = OnePasswordImporter(runner: ProcessCommandRunner(), executable: executable, environment: environment)
+        return await importer.lookup(emails: emails)
+    }
+
+    /// Range les jetons trouvés dans l'élément de trousseau de l'app (compte = e-mail) et relit
+    /// les comptes concernés. Après un 401, un jeton identique au jeton refusé n'est pas rangé.
+    private func applyOnePassword(_ lookup: OnePasswordLookup, ids: [UUID],
+                                  trigger: OnePasswordTrigger) async -> (imported: [String], missing: [String]) {
+        var imported: [String] = []
+        var missing: [String] = []
+        for id in ids {
+            guard let email = accounts.first(where: { $0.id == id })?.email, let entry = lookup.entry(for: email) else { continue }
+            switch entry {
+            case .found(let secret):
+                let current = trigger == .unauthorized ? await keychain.readYearToken(email: email) : nil
+                guard OnePasswordRules.shouldReplace(current: current, with: secret, trigger: trigger),
+                      stillTracked(id, email: email) else { continue }
+                do {
+                    try YearTokenStore.store(secret.value, email: email)
+                } catch {
+                    continue
+                }
+                markYearToken(email: email, origin: .vault)
+                unauthorizedImports.reset(id)
+                fallbackThrottle.reset(id)
+                imported.append(email)
+                pollNow(id)
+            case .notFound, .invalid:
+                missing.append(email)
+            }
+        }
+        return (imported, missing)
+    }
+
+    /// Au lancement, une fois : un seul passage `op` pour tous les comptes sans jeton d'un an rangé
+    /// (et pas déjà cherchés sans succès). Aucun appel s'il n'y en a pas.
+    private func startupOnePasswordImport() async {
+        guard !isDemo, lastStoreError == nil else { return }
+        var withToken = Set<String>()
+        for account in accounts {
+            if let email = account.email, await keychain.hasYearToken(email: email) {
+                withToken.insert(EmailIdentity.normalize(email))
+            }
+        }
+        let ids = OnePasswordRules.startupCandidates(accounts.map { (id: $0.id, email: $0.email) },
+                                                     hasYearToken: withToken, knownMissing: onePasswordMissing)
+        guard !ids.isEmpty else { return }
+        let emails = ids.compactMap { id in accounts.first(where: { $0.id == id })?.email }
+        let lookup = await lookupOnePassword(emails: emails)
+        _ = await applyOnePassword(lookup, ids: ids, trigger: .startup)
+    }
+
+    /// « Importer depuis 1Password » : geste explicite, même pour un compte déjà cherché sans
+    /// succès ; remplace le jeton d'un an rangé. Le résultat s'affiche dans les réglages.
+    func importFromOnePassword(_ ids: [UUID]) {
+        guard !isDemo else {
+            yearTokenMessage = "Indisponible en démo."
+            return
+        }
+        let targets = ids.filter { id in accounts.first(where: { $0.id == id })?.email.map(EmailIdentity.isPlausible) ?? false }
+        guard !targets.isEmpty else {
+            yearTokenMessage = "Choisissez un compte qui a un e-mail."
+            return
+        }
+        settingsOpen = true
+        yearTokenMessage = "Recherche dans 1Password, approuvez la demande d'autorisation si elle s'affiche…"
+        Task { [weak self] in
+            guard let self else { return }
+            let emails = targets.compactMap { id in self.accounts.first(where: { $0.id == id })?.email }
+            let lookup = await self.lookupOnePassword(emails: emails)
+            let result = await self.applyOnePassword(lookup, ids: targets, trigger: .manual)
+            self.yearTokenMessage = Self.onePasswordSummary(lookup, imported: result.imported, missing: result.missing)
+        }
+    }
+
+    static func onePasswordSummary(_ lookup: OnePasswordLookup, imported: [String], missing: [String]) -> String {
+        switch lookup {
+        case .unavailable(.notInstalled):
+            return "Import 1Password impossible, op introuvable (/opt/homebrew/bin, /usr/local/bin ou PATH du shell)."
+        case .unavailable(.timedOut):
+            return "Import 1Password impossible, pas de réponse en \(Int(OnePassword.timeout)) s (autorisation non approuvée ?)."
+        case .unavailable(.failed):
+            return "Import 1Password impossible, op a échoué (app verrouillée, intégration CLI désactivée ou autorisation refusée)."
+        case .unavailable(.cancelled):
+            return "Import 1Password annulé."
+        case .completed:
+            var parts: [String] = []
+            if !imported.isEmpty { parts.append("jeton importé pour \(imported.joined(separator: ", ")) (identité non vérifiée)") }
+            if !missing.isEmpty {
+                parts.append("aucun élément « \(OnePassword.tag) » valable pour \(missing.joined(separator: ", "))")
+            }
+            return "Import 1Password terminé, " + (parts.isEmpty ? "rien à importer." : parts.joined(separator: " ; ") + ".")
+        }
+    }
+
+    /// Nouveau compte dont le jeton d'un an a été trouvé dans 1Password. Jeton rangé, compte
+    /// enregistré et lu tout de suite (5 h et semaine). La connexion privée reste à créer pour le
+    /// détail par modèle et l'identité vérifiée. Faux si le compte est déjà suivi ou si le
+    /// rangement échoue : le login privé prend alors le relais.
+    func addAccount(_ account: AccountConfig, onePasswordToken secret: YearTokenSecret) -> Bool {
+        guard !isDemo, let email = account.email,
+              !accounts.contains(where: { $0.id == account.id || EmailIdentity.same($0.email, email) }) else { return false }
+        do {
+            try YearTokenStore.store(secret.value, email: email)
+        } catch {
+            return false
+        }
+        markYearToken(email: email, origin: .vault)
+        accounts.append(account)
+        var state = AccountPollState()
+        state.connection = .needsConnect
+        states[account.id] = state
+        persist()
+        fallbackThrottle.reset(account.id)
+        unauthorizedImports.reset(account.id)
+        pollNow(account.id)
+        return true
+    }
+
+    enum YearTokenOrigin { case pasted, vault }
+
+    /// Retient l'origine du jeton d'un an rangé pour cet e-mail (aucun secret).
+    private func markYearToken(email: String, origin: YearTokenOrigin) {
+        let key = EmailIdentity.normalize(email)
+        var next = onePasswordEmails
+        if origin == .vault { next.insert(key) } else { next.remove(key) }
+        guard next != onePasswordEmails else { return }
+        onePasswordEmails = next
+        defaults.set(next.sorted(), forKey: SettingsKey.onePasswordEmails)
     }
 
     /// Change l'e-mail d'un compte : l'ancienne connexion privée ne vaut plus, reconnexion requise.

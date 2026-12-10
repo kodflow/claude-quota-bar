@@ -76,7 +76,9 @@ make app && open QuotaBar.app
   `~/Library/Application Support/QuotaBar/slots/<id>`, passé à `claude` dans
   `CLAUDE_CONFIG_DIR` et `CLAUDE_SECURESTORAGE_CONFIG_DIR` (entrée trousseau
   `Claude Code-credentials-<sha256(dossier)[:8]>`, écrite par `claude` seul).
-  « Ajouter un compte » demande l'e-mail ; « Connecter » lance
+  « Ajouter un compte » demande l'e-mail, cherche d'abord un jeton d'un an dans 1Password
+  (voir [1Password](#1password)) et, s'il n'y en a pas, lance d'elle-même le login privé, une
+  fois ; « Connecter » lance
   `claude auth login --claudeai --email <e-mail>` dans cet emplacement : le navigateur, déjà
   connecté, n'a plus qu'à autoriser. Ensuite `GET /api/oauth/profile` doit renvoyer cet
   e-mail ; sinon `claude auth logout` dans l'emplacement privé, refus affiché, rien n'est gardé.
@@ -143,8 +145,53 @@ Engrenage du popover > « Réglages… » : une petite section repliable s'affic
   le renouvellement délégué gardent leur logique.
 - **Coller un jeton d'un an** : choix du compte, champ masqué, « Ranger » : remplace le jeton
   d'un an de ce compte dans l'élément de trousseau de l'app. Le jeton n'est jamais affiché.
+  « Importer depuis 1Password » fait la même chose depuis 1Password, pour le compte choisi ou,
+  sans choix, pour tous les comptes qui ont un e-mail.
 - **Notifier à 80 % et 95 %** : désactivé par défaut. Notification macOS locale (aucun
   réseau, aucun courriel), une seule fois par fenêtre et par reset ; si les deux seuils sont
   franchis d'un coup, seul le plus haut part. La permission n'est demandée qu'à l'activation.
   Le calcul est pur (`UsageAlerts` dans `QuotaCore`, testé) ; les alertes déjà vues sont
   gardées entre deux lancements. Les notifications exigent `QuotaBar.app` (pas `swift run`).
+
+## 1Password
+
+Le jeton d'un an d'un compte peut venir de 1Password au lieu d'être collé. L'app passe par la CLI
+`op` (cherchée dans `/opt/homebrew/bin/op`, `/usr/local/bin/op`, puis le PATH du shell de login)
+et par l'intégration de l'app 1Password (Réglages de 1Password > Développeur > « Intégrer avec la
+CLI 1Password »).
+
+**Convention de l'élément** : catégorie API Credential, tag `quotabar`, champ texte `email` =
+e-mail du compte Claude, jeton `claude setup-token` (`sk-ant-oat…`, scope `user:inference`) dans
+le champ `credential`. Le titre est libre : l'app ne s'en sert pas. Si plusieurs éléments portent
+le même e-mail, le plus récemment modifié l'emporte. Un champ `credential` qui n'est pas un jeton
+`sk-ant-oat…` est ignoré.
+
+**Recherche** : `op item list --tags quotabar --format json`, puis, élément par élément,
+`op item get <id> --vault <coffre> --fields label=email --format json` (seul le champ `email`
+sort d'`op`), jusqu'à trouver chaque e-mail cherché (comparé sans casse) ; enfin
+`op read op://<coffre>/<élément>/credential`. Les sorties d'`op` ne sont lues qu'en mémoire,
+jamais journalisées, affichées ni écrites. Le jeton est rangé dans l'élément de trousseau de l'app
+(`io.github.kodflow.claude-quota-bar.token`, compte = e-mail), comme un jeton collé ; l'app ne
+relit plus 1Password ensuite.
+
+**Quand l'app appelle `op`** (jamais dans la boucle de lecture) :
+
+- à l'ajout d'un compte : jeton trouvé, il est importé et les quotas 5 h et semaine s'affichent
+  aussitôt ; sinon le login privé part, une fois ;
+- une fois au lancement, en un seul passage pour tous les comptes sans jeton d'un an rangé. Un
+  e-mail sans élément valable est retenu (`UserDefaults`, clé `onePasswordMissing`, aucun secret)
+  et n'est plus cherché aux lancements suivants ; « Importer depuis 1Password » le recherche ;
+- sur « Importer depuis 1Password » (Réglages, ou menu `…` du compte) ;
+- quand le jeton d'un an rangé reçoit un 401 : un seul passage par compte, jusqu'à la prochaine
+  lecture réussie ou au prochain jeton rangé ; un jeton identique au jeton refusé n'est pas
+  réimporté.
+
+**Autorisation à approuver** : chaque passage peut ouvrir la demande d'autorisation de 1Password
+(Touch ID ou mot de passe) ; elle vaut environ 10 min d'inactivité. Chaque appel a 60 s pour
+répondre, puis `op` reçoit SIGTERM. `op` absent, refus ou délai dépassé : aucun message bloquant,
+l'ajout d'un compte passe au login privé (le geste explicite affiche la cause dans les réglages).
+
+**Identité** : un jeton d'un an n'a pas le scope profil. La correspondance repose sur le champ
+`email` de l'élément ; le compte affiche « Jeton 1Password, identité non vérifiée ». La connexion
+privée, quand elle existe, reste prioritaire (détail par modèle, identité vérifiée) ; le jeton sert
+de source sans elle, et de filet ensuite.
