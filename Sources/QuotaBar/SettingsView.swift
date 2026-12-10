@@ -85,6 +85,9 @@ struct SettingsSection: View {
                 HStack(spacing: 6) {
                     SecureField("ops_…", text: $pastedServiceToken)
                         .textFieldStyle(.roundedBorder)
+                    Button("Coller") {
+                        if let value = EditMenu.pasteboardToken() { pastedServiceToken = value }
+                    }
                     Button("Tester et ranger") {
                         model.installServiceAccount(pastedServiceToken)
                         pastedServiceToken = ""
@@ -155,6 +158,9 @@ struct SettingsSection: View {
                     HStack(spacing: 6) {
                         SecureField("claude setup-token", text: $pastedToken)
                             .textFieldStyle(.roundedBorder)
+                        Button("Coller") {
+                            if let value = EditMenu.pasteboardToken() { pastedToken = value }
+                        }
                         Button("Ranger") {
                             guard let id = selected else { return }
                             model.storeYearToken(pastedToken, for: id)
