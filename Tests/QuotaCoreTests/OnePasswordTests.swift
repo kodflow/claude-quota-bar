@@ -39,71 +39,129 @@ private final class FakeRunner: CommandRunner, @unchecked Sendable {
 
 private func ok(_ text: String) -> CommandOutcome { .exited(status: 0, stdout: Data(text.utf8)) }
 
-private let listJSON = """
+private let vaultsJSON = """
+[{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"QuotaBar"},{"id":"wwwwwwwwwwwwwwwwwwwwwwwwww","name":"Autre"}]
+"""
+
+private let vaultVJSON = """
 [
-  {"id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","title":"t1","vault":{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"Perso"},
+  {"id":"aaaaaaaaaaaaaaaaaaaaaaaaaa","title":"t1","vault":{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"QuotaBar"},
    "category":"API_CREDENTIAL","tags":["quotabar"],"updated_at":"2026-11-01T10:00:00Z"},
-  {"id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","title":"t2","vault":{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"Perso"},
-   "category":"API_CREDENTIAL","tags":["quotabar"],"updated_at":"2026-12-01T10:00:00Z"},
-  {"id":"cccccccccccccccccccccccccc","title":"t3","vault":{"id":"wwwwwwwwwwwwwwwwwwwwwwwwww","name":"Pro"},
-   "category":"API_CREDENTIAL","tags":["quotabar"],"updated_at":"2026-10-01T10:00:00Z"}
+  {"id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","title":"t2","vault":{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"QuotaBar"},
+   "category":"API_CREDENTIAL","tags":["QuotaBar"],"updated_at":"2026-12-01T10:00:00Z"},
+  {"id":"dddddddddddddddddddddddddd","title":"t4","vault":{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"QuotaBar"},
+   "category":"API_CREDENTIAL","updated_at":"2026-09-01T10:00:00Z"},
+  {"id":"eeeeeeeeeeeeeeeeeeeeeeeeee","title":"t5","vault":{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"QuotaBar"},
+   "category":"LOGIN","updated_at":"2026-12-05T10:00:00Z"},
+  {"id":"ffffffffffffffffffffffffff","title":"t6","vault":{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"QuotaBar"},
+   "category":"API_CREDENTIAL","updated_at":"2026-08-01T10:00:00Z"}
 ]
+"""
+
+private let vaultWJSON = """
+[{"id":"cccccccccccccccccccccccccc","title":"t3","vault":{"id":"wwwwwwwwwwwwwwwwwwwwwwwwww","name":"Autre"},
+  "category":"API_CREDENTIAL","tags":["quotabar"],"updated_at":"2026-10-01T10:00:00Z"}]
 """
 
 private func emailField(_ email: String) -> String {
     #"{"id":"x1","type":"STRING","label":"email","value":"\#(email)","reference":"op://v/i/email"}"#
 }
 
-/// 1Password fictif : aaaa = a@example.com, bbbb = a@example.com (plus récent), cccc = b@example.com.
-private func standardRunner(read: @escaping @Sendable (String) -> CommandOutcome = { _ in ok(fakeToken + "\n") }) -> FakeRunner {
+/// 1Password fictif. Coffre QuotaBar : aaaa = a@ (tag), bbbb = a@ (tag, plus récent), dddd = d@
+/// (API Credential sans tag, jeton d'un an), eeee = connexion (ignorée), ffff = f@ (API Credential
+/// sans tag, clé d'API : ignorée). Coffre Autre : cccc = b@ (tag).
+private func standardRunner(whoami: String = #"{"user_type":"SERVICE_ACCOUNT"}"#,
+                            read: @escaping @Sendable (String) -> CommandOutcome = { ref in
+                                ok((ref.contains("ffffffffff") ? fakeAPIKey : fakeToken) + "\n")
+                            }) -> FakeRunner {
     FakeRunner { args in
-        switch args.first {
-        case "item" where args[1] == "list": return ok(listJSON)
-        case "item" where args[1] == "get":
+        switch (args.first, args.count > 1 ? args[1] : "") {
+        case ("whoami", _): return ok(whoami)
+        case ("vault", "list"): return ok(vaultsJSON)
+        case ("item", "list"): return ok(args[3].hasPrefix("vvvv") ? vaultVJSON : vaultWJSON)
+        case ("item", "get"):
             switch args[2] {
             case "aaaaaaaaaaaaaaaaaaaaaaaaaa": return ok(emailField("a@example.com"))
             case "bbbbbbbbbbbbbbbbbbbbbbbbbb": return ok(emailField("A@Example.com"))
+            case "dddddddddddddddddddddddddd": return ok(emailField("d@example.com"))
+            case "ffffffffffffffffffffffffff": return ok(emailField("f@example.com"))
             default: return ok(emailField("b@example.com"))
             }
-        case "read": return read(args[1])
+        case ("read", _): return read(args[1])
         default: return .exited(status: 1, stdout: Data())
         }
     }
 }
 
-// MARK: - Arguments et analyse
+private func importer(_ runner: FakeRunner) -> OnePasswordImporter<FakeRunner> {
+    OnePasswordImporter(runner: runner, executable: "/opt/homebrew/bin/op")
+}
+
+// MARK: - Arguments, environnement et analyse
 
 @Test func onePasswordArgumentsNeverAskForTheWholeItem() {
-    #expect(OnePassword.listArguments == ["item", "list", "--tags", "quotabar", "--format", "json"])
+    #expect(OnePassword.vaultListArguments == ["vault", "list", "--format", "json"])
+    #expect(OnePassword.whoamiArguments == ["whoami", "--format", "json"])
+    #expect(OnePassword.itemListArguments(vaultID: "vvvv") == ["item", "list", "--vault", "vvvv", "--format", "json"])
+    #expect(OnePassword.itemListArguments(vaultID: "a b") == nil)
     let item = OnePasswordItem(id: "aaaaaaaaaaaaaaaaaaaaaaaaaa", vaultID: "vvvvvvvvvvvvvvvvvvvvvvvvvv")
     #expect(OnePassword.emailArguments(item) == ["item", "get", "aaaaaaaaaaaaaaaaaaaaaaaaaa", "--vault",
                                                  "vvvvvvvvvvvvvvvvvvvvvvvvvv", "--fields", "label=email", "--format", "json"])
     #expect(OnePassword.readArguments(item) == ["read", "op://vvvvvvvvvvvvvvvvvvvvvvvvvv/aaaaaaaaaaaaaaaaaaaaaaaaaa/credential"])
     // Un identifiant inattendu n'entre jamais dans une référence.
-    let odd = OnePasswordItem(id: "abc/../x", vaultID: "vvvv")
-    #expect(OnePassword.readArguments(odd) == nil)
+    #expect(OnePassword.readArguments(OnePasswordItem(id: "abc/../x", vaultID: "vvvv")) == nil)
     #expect(OnePassword.emailArguments(OnePasswordItem(id: "abc", vaultID: "")) == nil)
     #expect(!OnePassword.isValidID("é1"))
 }
 
-@Test func onePasswordListParsing() {
-    let items = OnePasswordParser.items(Data(listJSON.utf8))
-    #expect(items?.count == 3)
-    #expect(items?.first?.vaultID == "vvvvvvvvvvvvvvvvvvvvvvvvvv")
+@Test func opEnvironmentCarriesOnlyTheServiceAccount() {
+    let token = ServiceAccountToken(OnePassword.serviceTokenPrefix + "fictif")!
+    let base = ["HOME": "/Users/test", "OP_ACCOUNT": "x", "OP_SESSION_abc": "x", "OP_CONNECT_HOST": "x",
+                "OP_CONNECT_TOKEN": "x", "OP_SERVICE_ACCOUNT_TOKEN": "x", "PATH": "/usr/bin"]
+    let env = OnePassword.environment(base: base, serviceToken: token, path: "/opt/homebrew/bin:/usr/bin")
+    #expect(env["OP_SERVICE_ACCOUNT_TOKEN"] == token.value)
+    #expect(env["OP_ACCOUNT"] == nil)
+    #expect(env["OP_SESSION_abc"] == nil)
+    #expect(env["OP_CONNECT_HOST"] == nil && env["OP_CONNECT_TOKEN"] == nil)
+    #expect(env["OP_BIOMETRIC_UNLOCK_ENABLED"] == "false")
+    #expect(env["PATH"] == "/opt/homebrew/bin:/usr/bin")
+    #expect(env["HOME"] == "/Users/test")
+    // Le jeton n'est jamais passé en argument.
+    let allArguments = [OnePassword.whoamiArguments, OnePassword.vaultListArguments].joined()
+    #expect(!allArguments.contains { $0.hasPrefix(OnePassword.serviceTokenPrefix) })
+}
+
+@Test func serviceAccountTokenIsValidatedAndNeverPrinted() {
+    let token = ServiceAccountToken("  \(OnePassword.serviceTokenPrefix)abc\n")
+    #expect(token?.value == OnePassword.serviceTokenPrefix + "abc")
+    let printed = token.map { "\($0)" }
+    #expect(printed == "<jeton masqué>")
+    #expect(ServiceAccountToken(OnePassword.serviceTokenPrefix) == nil)
+    #expect(ServiceAccountToken(fakeToken) == nil)
+    #expect(ServiceAccountToken("") == nil)
+}
+
+@Test func onePasswordParsing() {
+    #expect(OnePasswordParser.vaults(Data(vaultsJSON.utf8))?.map(\.name) == ["QuotaBar", "Autre"])
+    #expect(OnePasswordParser.vaults(Data("{}".utf8)) == nil)
+    let items = OnePasswordParser.items(Data(vaultVJSON.utf8))
+    // La connexion (LOGIN sans tag) est écartée ; tag comparé sans casse.
+    #expect(items?.map(\.id.first) == ["a", "b", "d", "f"])
+    #expect(items?.map(\.tagged) == [true, true, false, false])
     #expect(items?.first?.updatedAt == RFC3339.parse("2026-11-01T10:00:00Z"))
     #expect(OnePasswordParser.items(Data("[]".utf8)) == [])
-    #expect(OnePasswordParser.items(Data("{}".utf8)) == nil)
     #expect(OnePasswordParser.items(Data("not json".utf8)) == nil)
-    // Élément sans coffre : ignoré.
-    #expect(OnePasswordParser.items(Data(#"[{"id":"a"}]"#.utf8)) == [])
+    #expect(OnePasswordParser.items(Data(#"[{"id":"a","tags":["quotabar"]}]"#.utf8)) == [])
+    #expect(OnePasswordParser.isServiceAccount(Data(#"{"user_type":"SERVICE_ACCOUNT","url":"x"}"#.utf8)))
+    #expect(!OnePasswordParser.isServiceAccount(Data(#"{"user_type":"HUMAN"}"#.utf8)))
+    #expect(!OnePasswordParser.isServiceAccount(Data("oops".utf8)))
 }
 
 @Test func onePasswordEmailParsingAcceptsEveryShape() {
     #expect(OnePasswordParser.email(Data(emailField("a@example.com").utf8)) == "a@example.com")
     #expect(OnePasswordParser.email(Data("[\(emailField("a@example.com"))]".utf8)) == "a@example.com")
-    let whole = #"{"id":"i","fields":[{"id":"credential","label":"credential","value":"secret"},{"id":"q","label":"Email","value":" a@example.com "}]}"#
+    let whole = #"{"id":"i","fields":[{"id":"credential","label":"credential","value":"x"},{"id":"q","label":"Email","value":" a@example.com "}]}"#
     #expect(OnePasswordParser.email(Data(whole.utf8)) == "a@example.com")
-    // Pas de champ e-mail, valeur non plausible, JSON invalide.
     #expect(OnePasswordParser.email(Data(#"{"label":"username","value":"a@example.com"}"#.utf8)) == nil)
     #expect(OnePasswordParser.email(Data(#"{"label":"email","value":"pas une adresse"}"#.utf8)) == nil)
     #expect(OnePasswordParser.email(Data("oops".utf8)) == nil)
@@ -131,76 +189,91 @@ private func standardRunner(read: @escaping @Sendable (String) -> CommandOutcome
     #expect(OnePassword.locate(loginPath: nil, isExecutable: { _ in false }) == nil)
 }
 
-// MARK: - Passage op
+// MARK: - Passages op
 
-@Test func lookupMatchesEmailCaseInsensitivelyAndPrefersNewestItem() async {
+@Test func lookupDiscoversVaultsAndPrefersNewestItem() async {
     let runner = standardRunner()
-    let importer = OnePasswordImporter(runner: runner, executable: "/opt/homebrew/bin/op")
-    let lookup = await importer.lookup(emails: ["a@example.com"])
+    let lookup = await importer(runner).lookup(emails: ["a@example.com"])
     #expect(lookup.entry(for: "A@example.COM") == .found(YearTokenSecret(fakeToken)!))
-    // Liste, puis bbbb (le plus récent) suffit : aucun get de plus, un seul read, sur bbbb.
-    #expect(runner.calls.count == 3)
-    #expect(runner.calls[1][2] == "bbbbbbbbbbbbbbbbbbbbbbbbbb")
-    #expect(runner.calls[2] == ["read", "op://vvvvvvvvvvvvvvvvvvvvvvvvvv/bbbbbbbbbbbbbbbbbbbbbbbbbb/credential"])
+    // Coffres, une liste par coffre, puis bbbb (le plus récent) suffit : un seul read, sur bbbb.
+    let reads = runner.calls.filter { $0.first == "read" }
+    #expect(runner.calls.first == OnePassword.vaultListArguments)
+    #expect(runner.calls.filter { $0.count > 1 && $0[1] == "list" && $0[0] == "item" }.count == 2)
+    #expect(reads == [["read", "op://vvvvvvvvvvvvvvvvvvvvvvvvvv/bbbbbbbbbbbbbbbbbbbbbbbbbb/credential"]])
+    #expect(!runner.calls.contains { $0.contains("--tags") })
 }
 
-@Test func lookupGroupsAccountsInOnePassage() async {
+@Test func lookupFindsUntaggedApiCredentialWithYearToken() async {
     let runner = standardRunner()
-    let importer = OnePasswordImporter(runner: runner, executable: "op")
-    let lookup = await importer.lookup(emails: ["a@example.com", "b@example.com", "c@example.com"])
-    #expect(lookup.entry(for: "a@example.com") == .found(YearTokenSecret(fakeToken)!))
+    let lookup = await importer(runner).lookup(emails: ["d@example.com", "f@example.com", "b@example.com", "z@example.com"])
+    #expect(lookup.entry(for: "d@example.com") == .found(YearTokenSecret(fakeToken)!))
     #expect(lookup.entry(for: "b@example.com") == .found(YearTokenSecret(fakeToken)!))
-    #expect(lookup.entry(for: "c@example.com") == .notFound)
-    // Une seule liste pour tous les comptes.
-    let lists = runner.calls.filter { $0.count > 1 && $0[1] == "list" }.count
-    let reads = runner.calls.filter { $0.first == "read" }.count
-    #expect(lists == 1)
-    #expect(reads == 2)
+    // Sans tag et sans jeton d'un an : ignoré, pas « invalide ».
+    #expect(lookup.entry(for: "f@example.com") == .notFound)
+    #expect(lookup.entry(for: "z@example.com") == .notFound)
 }
 
 @Test func lookupWithNothingToSearchNeverCallsOp() async {
     let runner = standardRunner()
-    let lookup = await OnePasswordImporter(runner: runner, executable: "op").lookup(emails: ["", "pas une adresse"])
+    let lookup = await importer(runner).lookup(emails: ["", "pas une adresse"])
     #expect(lookup == .completed([:]))
     #expect(runner.calls.isEmpty)
 }
 
-@Test func lookupRejectsSomethingThatIsNotAYearToken() async {
+@Test func taggedItemWithoutYearTokenIsInvalid() async {
     let runner = standardRunner(read: { _ in ok(fakeAPIKey) })
-    let lookup = await OnePasswordImporter(runner: runner, executable: "op").lookup(emails: ["b@example.com"])
+    let lookup = await importer(runner).lookup(emails: ["b@example.com"])
     #expect(lookup.entry(for: "b@example.com") == .invalid)
     let failing = standardRunner(read: { _ in .exited(status: 1, stdout: Data()) })
-    let failed = await OnePasswordImporter(runner: failing, executable: "op").lookup(emails: ["b@example.com"])
-    #expect(failed.entry(for: "b@example.com") == .invalid)
+    #expect(await importer(failing).lookup(emails: ["b@example.com"]).entry(for: "b@example.com") == .invalid)
+}
+
+@Test func newestInvalidItemFallsBackToOlderValidOne() async {
+    // bbbb (le plus récent) n'a pas de jeton valable : aaaa, plus ancien, prend le relais.
+    let runner = standardRunner(read: { ref in ok(ref.contains("bbbbbbbbbb") ? fakeAPIKey : fakeToken) })
+    let lookup = await importer(runner).lookup(emails: ["a@example.com"])
+    #expect(lookup.entry(for: "a@example.com") == .found(YearTokenSecret(fakeToken)!))
 }
 
 @Test func lookupUnavailableWhenOpFailsOrTimesOut() async {
-    let refused = FakeRunner { _ in .exited(status: 1, stdout: Data("[ERROR] authorization timeout".utf8)) }
-    #expect(await OnePasswordImporter(runner: refused, executable: "op").lookup(emails: ["a@example.com"]) == .unavailable(.failed))
+    let refused = FakeRunner { _ in .exited(status: 1, stdout: Data()) }
+    #expect(await importer(refused).lookup(emails: ["a@example.com"]) == .unavailable(.failed))
     let slow = FakeRunner { _ in .timedOut }
-    #expect(await OnePasswordImporter(runner: slow, executable: "op").lookup(emails: ["a@example.com"]) == .unavailable(.timedOut))
+    #expect(await importer(slow).lookup(emails: ["a@example.com"]) == .unavailable(.timedOut))
     let missing = FakeRunner { _ in .launchFailed }
-    #expect(await OnePasswordImporter(runner: missing, executable: "op").lookup(emails: ["a@example.com"]) == .unavailable(.notInstalled))
+    #expect(await importer(missing).lookup(emails: ["a@example.com"]) == .unavailable(.notInstalled))
     let garbage = FakeRunner { _ in ok("pas du json") }
-    #expect(await OnePasswordImporter(runner: garbage, executable: "op").lookup(emails: ["a@example.com"]) == .unavailable(.failed))
-    // Délai dépassé pendant la lecture du jeton : tout le passage est abandonné.
+    #expect(await importer(garbage).lookup(emails: ["a@example.com"]) == .unavailable(.failed))
     let lateTimeout = standardRunner(read: { _ in .timedOut })
-    #expect(await OnePasswordImporter(runner: lateTimeout, executable: "op").lookup(emails: ["a@example.com"]) == .unavailable(.timedOut))
+    #expect(await importer(lateTimeout).lookup(emails: ["a@example.com"]) == .unavailable(.timedOut))
 }
 
-@Test func lookupSkipsItemsWhoseEmailCannotBeRead() async {
-    let runner = FakeRunner { args in
-        if args[1] == "list" { return ok(listJSON) }
-        if args.first == "read" { return ok(fakeToken) }
-        // bbbb illisible, aaaa sans e-mail, cccc = b@example.com.
-        switch args[2] {
-        case "bbbbbbbbbbbbbbbbbbbbbbbbbb": return .exited(status: 1, stdout: Data())
-        case "aaaaaaaaaaaaaaaaaaaaaaaaaa": return ok("[]")
-        default: return ok(emailField("b@example.com"))
-        }
+@Test func verifyServiceAccountScansEverything() async {
+    let runner = standardRunner()
+    let result = await importer(runner).verifyServiceAccount()
+    guard case .success(let scan) = result else {
+        Issue.record("vérification en échec")
+        return
     }
-    let lookup = await OnePasswordImporter(runner: runner, executable: "op").lookup(emails: ["b@example.com"])
-    #expect(lookup.entry(for: "b@example.com") == .found(YearTokenSecret(fakeToken)!))
+    #expect(runner.calls.first == OnePassword.whoamiArguments)
+    #expect(scan.vaults.map(\.name) == ["QuotaBar", "Autre"])
+    #expect(Set(scan.tokens.keys) == ["a@example.com", "b@example.com", "d@example.com"])
+    #expect(scan.invalid.isEmpty)
+    let report = ServiceAccountReport.make(scan: scan, trackedEmails: ["A@example.com", "c@example.com"])
+    #expect(report.vaults == ["Autre", "QuotaBar"])
+    #expect(report.tokenCount == 3)
+    #expect(report.matched == ["A@example.com"])
+    #expect(report.withoutToken == ["c@example.com"])
+    #expect(report.untracked == ["b@example.com", "d@example.com"])
+}
+
+@Test func verifyRefusesAPersonalAccount() async {
+    let runner = standardRunner(whoami: #"{"user_type":"HUMAN"}"#)
+    #expect(await importer(runner).verifyServiceAccount() == .failure(.notServiceAccount))
+    // Rien n'est lu après le refus.
+    #expect(runner.calls == [OnePassword.whoamiArguments])
+    let rejected = FakeRunner { _ in .exited(status: 1, stdout: Data()) }
+    #expect(await importer(rejected).verifyServiceAccount() == .failure(.failed))
 }
 
 // MARK: - Règles
@@ -212,36 +285,34 @@ private func standardRunner(read: @escaping @Sendable (String) -> CommandOutcome
     #expect(OnePasswordRules.planForNewAccount(email: "b@example.com", lookup: found) == .privateLogin)
     #expect(OnePasswordRules.planForNewAccount(email: "a@example.com",
                                                lookup: .completed(["a@example.com": .invalid])) == .privateLogin)
-    for reason in [OnePasswordLookup.Unavailable.notInstalled, .failed, .timedOut, .cancelled] {
+    for reason in [OnePasswordLookup.Unavailable.notInstalled, .noServiceToken, .notServiceAccount, .failed, .timedOut, .cancelled] {
         #expect(OnePasswordRules.planForNewAccount(email: "a@example.com", lookup: .unavailable(reason)) == .privateLogin)
     }
 }
 
-@Test func startupCandidatesSkipAccountsWithTokenOrKnownMissing() {
-    let ids = (0..<5).map { _ in UUID() }
-    let accounts: [(id: UUID, email: String?)] = [
-        (ids[0], "a@example.com"), (ids[1], "B@example.com"), (ids[2], nil), (ids[3], "c@example.com"), (ids[4], "d@example.com"),
-    ]
-    let candidates = OnePasswordRules.startupCandidates(accounts, hasYearToken: ["b@example.com"], knownMissing: ["c@example.com"])
-    #expect(candidates == [ids[0], ids[4]])
-    #expect(OnePasswordRules.startupCandidates([], hasYearToken: [], knownMissing: []).isEmpty)
-}
-
-@Test func missingSetFollowsLookupResults() {
+@Test func automaticPassesNeverRewriteTheSameToken() {
     let secret = YearTokenSecret(fakeToken)!
-    let lookup = OnePasswordLookup.completed(["a@example.com": .found(secret), "b@example.com": .notFound, "c@example.com": .invalid])
-    #expect(OnePasswordRules.updatedMissing(["a@example.com", "z@example.com"], lookup: lookup)
-            == ["b@example.com", "c@example.com", "z@example.com"])
-    // Passage indisponible : rien n'est conclu.
-    #expect(OnePasswordRules.updatedMissing(["z@example.com"], lookup: .unavailable(.timedOut)) == ["z@example.com"])
-}
-
-@Test func unauthorizedNeverReimportsTheSameRefusedToken() {
-    let secret = YearTokenSecret(fakeToken)!
-    #expect(!OnePasswordRules.shouldReplace(current: fakeToken, with: secret, trigger: .unauthorized))
-    #expect(OnePasswordRules.shouldReplace(current: otherToken, with: secret, trigger: .unauthorized))
-    #expect(OnePasswordRules.shouldReplace(current: nil, with: secret, trigger: .unauthorized))
+    for trigger in [OnePasswordTrigger.unauthorized, .startup, .resync, .rotation] {
+        #expect(!OnePasswordRules.shouldReplace(current: fakeToken, with: secret, trigger: trigger))
+        #expect(OnePasswordRules.shouldReplace(current: otherToken, with: secret, trigger: trigger))
+        #expect(OnePasswordRules.shouldReplace(current: nil, with: secret, trigger: trigger))
+    }
     #expect(OnePasswordRules.shouldReplace(current: fakeToken, with: secret, trigger: .manual))
+    #expect(OnePasswordRules.shouldReplace(current: fakeToken, with: secret, trigger: .accountAdded))
+}
+
+@Test func resyncAtMostEverySixHours() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    #expect(OnePasswordRules.resyncDue(last: nil, now: now))
+    #expect(!OnePasswordRules.resyncDue(last: now.addingTimeInterval(-5 * 3600), now: now))
+    #expect(OnePasswordRules.resyncDue(last: now.addingTimeInterval(-6 * 3600), now: now))
+}
+
+@Test func scanLookupMapsFoundInvalidAndMissing() {
+    let secret = YearTokenSecret(fakeToken)!
+    let scan = OnePasswordScan(tokens: ["a@example.com": secret], invalid: ["b@example.com"])
+    let lookup = scan.lookup(emails: ["A@example.com", "b@example.com", "c@example.com", "nope"])
+    #expect(lookup == .completed(["a@example.com": .found(secret), "b@example.com": .invalid, "c@example.com": .notFound]))
 }
 
 @Test func unauthorizedGuardAllowsOnePassagePerEpisode() {

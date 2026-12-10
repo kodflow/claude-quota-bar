@@ -1,26 +1,37 @@
 import Foundation
 
-/// Import du jeton d'un an depuis 1Password (CLI `op`).
+/// Import du jeton d'un an depuis 1Password (CLI `op`), par un COMPTE DE SERVICE.
 ///
-/// Convention de l'élément : catégorie API Credential, tag `quotabar`, champ texte `email` = e-mail
-/// du compte, jeton `claude setup-token` dans le champ `credential`. La recherche passe par
-/// `op item list --tags quotabar`, puis `op item get <id> --fields label=email` (seul le champ
-/// e-mail sort d'`op`, jamais le jeton), et le jeton est lu par `op read op://<coffre>/<élément>/credential`.
+/// `op` reçoit le jeton du compte de service (`ops_…`) dans `OP_SERVICE_ACCOUNT_TOKEN`, dans son
+/// environnement seulement (jamais en argument, jamais journalisé), sans intégration de l'app
+/// 1Password : ni biométrie ni expiration d'autorisation. Aucun chemin en dur : l'app découvre les
+/// coffres visibles (`op vault list`), liste les éléments de chacun (`op item list --vault <id>`),
+/// garde ceux qui portent le tag `quotabar` ou sont de catégorie API Credential, lit leur champ
+/// `email` (`op item get --fields label=email`, le jeton ne sort jamais par là) et construit elle-même
+/// `op://<coffre>/<élément>/credential` pour `op read`. Un élément sans tag n'est retenu que si son
+/// `credential` est un jeton `sk-ant-oat…`.
 ///
-/// Chaque appel d'`op` peut demander une autorisation (biométrie) à l'app 1Password. L'app ne
-/// l'appelle qu'à l'ajout d'un compte, une fois au démarrage, sur geste explicite et après un 401
-/// du jeton d'un an, jamais dans la boucle de lecture. Les sorties d'`op` ne sont lues qu'en
-/// mémoire, jamais journalisées ni écrites.
+/// Les comptes de service ont des quotas de requêtes : l'app n'appelle `op` qu'à l'ajout d'un compte,
+/// au lancement, sur geste explicite, après un 401 du jeton d'un an et au plus toutes les 6 h, jamais
+/// dans la boucle de lecture. Les sorties d'`op` ne sont lues qu'en mémoire.
 public enum OnePassword {
     public static let tag = "quotabar"
     public static let emailField = "email"
     public static let credentialField = "credential"
-    /// Délai par appel : le temps d'approuver la demande d'autorisation de 1Password.
+    public static let apiCredentialCategory = "API_CREDENTIAL"
+    /// Délai par appel, SIGTERM au-delà.
     public static let timeout: TimeInterval = 60
+    /// Resynchronisation : au plus une fois toutes les 6 h, pour capter un jeton remplacé.
+    public static let resyncInterval: TimeInterval = 6 * 3600
     /// Emplacements habituels d'`op`, essayés avant le PATH du shell de login.
     public static let candidatePaths = ["/opt/homebrew/bin/op", "/usr/local/bin/op"]
     /// Préfixe d'un jeton `claude setup-token`.
     public static let yearTokenPrefix = "sk-ant-oat"
+    /// Préfixe d'un jeton de compte de service 1Password.
+    public static let serviceTokenPrefix = "ops_"
+    /// Élément de trousseau de l'app qui garde le jeton du compte de service.
+    public static let serviceAccountKeychainService = "io.github.kodflow.claude-quota-bar.op-service-account"
+    public static let serviceAccountKeychainAccount = "QuotaBar"
 
     /// Chemin d'`op` : emplacements habituels, puis chaque dossier du PATH du shell de login.
     public static func locate(loginPath: String?, isExecutable: (String) -> Bool) -> String? {
@@ -35,8 +46,26 @@ public enum OnePassword {
         return nil
     }
 
-    public static var listArguments: [String] {
-        ["item", "list", "--tags", tag, "--format", "json"]
+    /// Environnement d'`op` : le jeton du compte de service, et rien qui viserait un autre compte ou
+    /// l'intégration de l'app 1Password (`OP_ACCOUNT`, `OP_SESSION_*`, Connect).
+    public static func environment(base: [String: String], serviceToken: ServiceAccountToken,
+                                   path: String?) -> [String: String] {
+        var environment = base.filter { key, _ in
+            !(key.hasPrefix("OP_SESSION_") || ["OP_ACCOUNT", "OP_CONNECT_HOST", "OP_CONNECT_TOKEN",
+                                                "OP_SERVICE_ACCOUNT_TOKEN"].contains(key))
+        }
+        environment["OP_SERVICE_ACCOUNT_TOKEN"] = serviceToken.value
+        environment["OP_BIOMETRIC_UNLOCK_ENABLED"] = "false"
+        if let path { environment["PATH"] = path }
+        return environment
+    }
+
+    public static let whoamiArguments = ["whoami", "--format", "json"]
+    public static let vaultListArguments = ["vault", "list", "--format", "json"]
+
+    public static func itemListArguments(vaultID: String) -> [String]? {
+        guard isValidID(vaultID) else { return nil }
+        return ["item", "list", "--vault", vaultID, "--format", "json"]
     }
 
     /// `op item get` réduit au seul champ `email` : la sortie ne contient jamais le jeton.
@@ -45,8 +74,8 @@ public enum OnePassword {
         return ["item", "get", item.id, "--vault", item.vaultID, "--fields", "label=\(emailField)", "--format", "json"]
     }
 
-    /// `op read op://<coffre>/<élément>/credential`. Les identifiants sont ceux d'`op` (jamais un
-    /// titre) : un identifiant inattendu est refusé plutôt que glissé dans la référence.
+    /// `op read op://<coffre>/<élément>/credential`, construit à partir des identifiants d'`op`
+    /// (jamais un titre) : un identifiant inattendu est refusé plutôt que glissé dans la référence.
     public static func readArguments(_ item: OnePasswordItem) -> [String]? {
         guard isValidID(item.id), isValidID(item.vaultID) else { return nil }
         return ["read", "op://\(item.vaultID)/\(item.id)/\(credentialField)"]
@@ -54,7 +83,7 @@ public enum OnePassword {
 
     /// Identifiant `op` : lettres et chiffres ASCII seulement, 64 caractères au plus.
     public static func isValidID(_ id: String) -> Bool {
-        !id.isEmpty && id.count <= 64 && id.unicodeScalars.allSatisfy { ($0.isASCII) && CharacterSet.alphanumerics.contains($0) }
+        !id.isEmpty && id.count <= 64 && id.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
     }
 
     /// Vrai pour un jeton `claude setup-token` (et rien d'autre, ni clé d'API ni texte libre).
@@ -63,21 +92,34 @@ public enum OnePassword {
     }
 }
 
+/// Coffre visible du compte de service.
+public struct OnePasswordVault: Sendable, Equatable {
+    public var id: String
+    public var name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
 /// Élément 1Password repéré par `op item list` : identifiants seulement, jamais de secret.
 public struct OnePasswordItem: Sendable, Equatable {
     public var id: String
     public var vaultID: String
     public var updatedAt: Date?
+    /// Porte le tag `quotabar` : retenu sans condition sur sa catégorie.
+    public var tagged: Bool
 
-    public init(id: String, vaultID: String, updatedAt: Date? = nil) {
+    public init(id: String, vaultID: String, updatedAt: Date? = nil, tagged: Bool = true) {
         self.id = id
         self.vaultID = vaultID
         self.updatedAt = updatedAt
+        self.tagged = tagged
     }
 }
 
-/// Valeur secrète gardée en mémoire : jamais rendue par `description`, donc jamais imprimée par
-/// mégarde dans un journal ou un message.
+/// Jeton d'un an gardé en mémoire : jamais rendu par `description`.
 public struct YearTokenSecret: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     public let value: String
 
@@ -90,17 +132,50 @@ public struct YearTokenSecret: Sendable, Equatable, CustomStringConvertible, Cus
     public var debugDescription: String { description }
 }
 
+/// Jeton du compte de service (`ops_…`) gardé en mémoire : jamais rendu par `description`.
+public struct ServiceAccountToken: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let value: String
+
+    public init?(_ raw: String) {
+        guard let cleaned = YearToken.sanitize(raw), cleaned.hasPrefix(OnePassword.serviceTokenPrefix),
+              cleaned.count > OnePassword.serviceTokenPrefix.count else { return nil }
+        value = cleaned
+    }
+
+    public var description: String { "<jeton masqué>" }
+    public var debugDescription: String { description }
+}
+
 /// Lecture des sorties JSON d'`op`.
 public enum OnePasswordParser {
-    /// `op item list --format json` : identifiant, coffre et date de mise à jour. nil si la sortie
-    /// n'est pas une liste JSON.
+    /// `op whoami --format json` : vrai si c'est un compte de service.
+    public static func isServiceAccount(_ data: Data) -> Bool {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        return (object["user_type"] as? String)?.uppercased() == "SERVICE_ACCOUNT"
+    }
+
+    /// `op vault list --format json`. nil si la sortie n'est pas une liste JSON.
+    public static func vaults(_ data: Data) -> [OnePasswordVault]? {
+        guard let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return nil }
+        return array.compactMap { element in
+            guard let object = element as? [String: Any], let id = object["id"] as? String else { return nil }
+            return OnePasswordVault(id: id, name: (object["name"] as? String) ?? id)
+        }
+    }
+
+    /// `op item list --vault <id> --format json` : éléments au tag `quotabar`, ou de catégorie API
+    /// Credential (retenus sous condition). nil si la sortie n'est pas une liste JSON.
     public static func items(_ data: Data) -> [OnePasswordItem]? {
         guard let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return nil }
         return array.compactMap { element in
             guard let object = element as? [String: Any], let id = object["id"] as? String,
                   let vault = object["vault"] as? [String: Any], let vaultID = vault["id"] as? String else { return nil }
+            let tags = (object["tags"] as? [String] ?? []).map { $0.lowercased() }
+            let tagged = tags.contains(OnePassword.tag)
+            let category = (object["category"] as? String)?.uppercased()
+            guard tagged || category == OnePassword.apiCredentialCategory else { return nil }
             let updated = (object["updated_at"] as? String).flatMap(RFC3339.parse)
-            return OnePasswordItem(id: id, vaultID: vaultID, updatedAt: updated)
+            return OnePasswordItem(id: id, vaultID: vaultID, updatedAt: updated, tagged: tagged)
         }
     }
 
@@ -265,10 +340,10 @@ private final class OutputCollector: @unchecked Sendable {
 /// Ce que 1Password a donné pour un e-mail.
 public enum OnePasswordEntry: Sendable, Equatable {
     case found(YearTokenSecret)
-    /// Aucun élément `quotabar` dont le champ `email` est cet e-mail.
+    /// Aucun élément dont le champ `email` est cet e-mail.
     case notFound
-    /// Un élément correspond, mais son champ `credential` n'est pas un jeton `claude setup-token`
-    /// ou n'a pas pu être lu.
+    /// Un élément au tag `quotabar` correspond, mais son champ `credential` n'est pas un jeton
+    /// `claude setup-token` ou n'a pas pu être lu.
     case invalid
 }
 
@@ -277,9 +352,13 @@ public enum OnePasswordLookup: Sendable, Equatable {
     public enum Unavailable: Error, Sendable, Equatable {
         /// `op` introuvable.
         case notInstalled
-        /// `op` a répondu en échec (non connecté, autorisation refusée…).
+        /// Aucun jeton de compte de service rangé : `op` n'est pas appelé.
+        case noServiceToken
+        /// Le jeton ne correspond pas à un compte de service (`op whoami`).
+        case notServiceAccount
+        /// `op` a répondu en échec (jeton refusé, réseau, quota de requêtes…).
         case failed
-        /// Aucune réponse dans le délai (autorisation non approuvée) : SIGTERM envoyé.
+        /// Aucune réponse dans le délai : SIGTERM envoyé.
         case timedOut
         case cancelled
     }
@@ -299,10 +378,40 @@ public enum OnePasswordLookup: Sendable, Equatable {
     }
 }
 
-/// Un passage `op` pour plusieurs comptes : une liste, une lecture du champ `email` par élément
-/// jusqu'à ce que chaque e-mail ait son élément (le plus récent d'abord), un `op read` par e-mail
-/// trouvé. Aucun appel quand il n'y a rien à chercher.
+/// Balayage des coffres visibles : jeton valable par e-mail (élément le plus récent), e-mails dont
+/// l'élément au tag `quotabar` n'a pas de jeton valable.
+public struct OnePasswordScan: Sendable, Equatable {
+    public var vaults: [OnePasswordVault]
+    /// Jeton par e-mail normalisé.
+    public var tokens: [String: YearTokenSecret]
+    public var invalid: Set<String>
+
+    public init(vaults: [OnePasswordVault] = [], tokens: [String: YearTokenSecret] = [:], invalid: Set<String> = []) {
+        self.vaults = vaults
+        self.tokens = tokens
+        self.invalid = invalid
+    }
+
+    /// Résultat pour ces e-mails.
+    public func lookup(emails: [String]) -> OnePasswordLookup {
+        var entries: [String: OnePasswordEntry] = [:]
+        for email in emails where EmailIdentity.isPlausible(email) {
+            let key = EmailIdentity.normalize(email)
+            if let secret = tokens[key] {
+                entries[key] = .found(secret)
+            } else {
+                entries[key] = invalid.contains(key) ? .invalid : .notFound
+            }
+        }
+        return .completed(entries)
+    }
+}
+
+/// Passages `op` : balayage des coffres, recherche pour des comptes, vérification d'un jeton de
+/// compte de service. Aucun appel quand il n'y a rien à chercher.
 public struct OnePasswordImporter<Runner: CommandRunner>: Sendable {
+    public typealias Unavailable = OnePasswordLookup.Unavailable
+
     public let runner: Runner
     public let executable: String
     public let environment: [String: String]?
@@ -316,17 +425,52 @@ public struct OnePasswordImporter<Runner: CommandRunner>: Sendable {
         self.timeout = timeout
     }
 
+    /// Recherche pour ces e-mails : un balayage qui s'arrête dès que chacun a son jeton.
     public func lookup(emails: [String]) async -> OnePasswordLookup {
         let wanted = Set(emails.filter(EmailIdentity.isPlausible).map(EmailIdentity.normalize))
         guard !wanted.isEmpty else { return .completed([:]) }
+        switch await scan(wanted: wanted) {
+        case .success(let scan): return scan.lookup(emails: Array(wanted))
+        case .failure(let reason): return .unavailable(reason)
+        }
+    }
 
-        let items: [OnePasswordItem]
-        switch await run(OnePassword.listArguments) {
+    /// Vérification d'un jeton avant de le ranger : `op whoami` doit dire compte de service, puis
+    /// balayage complet (coffres visibles, jetons trouvés).
+    public func verifyServiceAccount() async -> Result<OnePasswordScan, Unavailable> {
+        switch await run(OnePassword.whoamiArguments) {
         case .success(let data):
-            guard let parsed = OnePasswordParser.items(data) else { return .unavailable(.failed) }
-            items = parsed
+            guard OnePasswordParser.isServiceAccount(data) else { return .failure(.notServiceAccount) }
         case .failure(let reason):
-            return .unavailable(reason)
+            return .failure(reason)
+        }
+        return await scan(wanted: nil)
+    }
+
+    /// `op vault list`, `op item list --vault <id>` par coffre, puis, du plus récent au plus ancien,
+    /// le champ `email` de chaque élément et `op read` pour un e-mail cherché sans jeton encore.
+    /// `wanted` nil : tous les e-mails.
+    public func scan(wanted: Set<String>?) async -> Result<OnePasswordScan, Unavailable> {
+        var result = OnePasswordScan()
+        switch await run(OnePassword.vaultListArguments) {
+        case .success(let data):
+            guard let vaults = OnePasswordParser.vaults(data) else { return .failure(.failed) }
+            result.vaults = vaults
+        case .failure(let reason):
+            return .failure(reason)
+        }
+
+        var items: [OnePasswordItem] = []
+        for vault in result.vaults {
+            guard let arguments = OnePassword.itemListArguments(vaultID: vault.id) else { continue }
+            switch await run(arguments) {
+            case .success(let data):
+                items += OnePasswordParser.items(data) ?? []
+            case .failure(.failed):
+                continue
+            case .failure(let reason):
+                return .failure(reason)
+            }
         }
 
         // Plusieurs éléments pour le même e-mail : le plus récemment modifié l'emporte.
@@ -338,45 +482,42 @@ public struct OnePasswordImporter<Runner: CommandRunner>: Sendable {
             default: return lhs.id < rhs.id
             }
         }
-        var matched: [String: OnePasswordItem] = [:]
-        for item in ordered where matched.count < wanted.count {
-            guard let arguments = OnePassword.emailArguments(item) else { continue }
-            switch await run(arguments) {
+        for item in ordered {
+            if let wanted, wanted.isSubset(of: Set(result.tokens.keys)) { break }
+            guard let emailArguments = OnePassword.emailArguments(item),
+                  let readArguments = OnePassword.readArguments(item) else { continue }
+            let email: String
+            switch await run(emailArguments) {
             case .success(let data):
-                guard let email = OnePasswordParser.email(data).map(EmailIdentity.normalize),
-                      wanted.contains(email), matched[email] == nil else { continue }
-                matched[email] = item
+                guard let found = OnePasswordParser.email(data) else { continue }
+                email = EmailIdentity.normalize(found)
             case .failure(.failed):
                 continue
             case .failure(let reason):
-                return .unavailable(reason)
+                return .failure(reason)
             }
-        }
-
-        var entries: [String: OnePasswordEntry] = [:]
-        for email in wanted.sorted() {
-            guard let item = matched[email] else {
-                entries[email] = .notFound
-                continue
-            }
-            guard let arguments = OnePassword.readArguments(item) else {
-                entries[email] = .invalid
-                continue
-            }
-            switch await run(arguments) {
+            if let wanted, !wanted.contains(email) { continue }
+            guard result.tokens[email] == nil else { continue }
+            switch await run(readArguments) {
             case .success(let data):
-                let secret = String(data: data, encoding: .utf8).flatMap(YearTokenSecret.init)
-                entries[email] = secret.map(OnePasswordEntry.found) ?? .invalid
+                if let secret = String(data: data, encoding: .utf8).flatMap(YearTokenSecret.init) {
+                    result.tokens[email] = secret
+                    result.invalid.remove(email)
+                } else if item.tagged {
+                    // Sans tag, un élément API Credential qui n'a pas de jeton d'un an est
+                    // simplement ignoré.
+                    result.invalid.insert(email)
+                }
             case .failure(.failed):
-                entries[email] = .invalid
+                if item.tagged { result.invalid.insert(email) }
             case .failure(let reason):
-                return .unavailable(reason)
+                return .failure(reason)
             }
         }
-        return .completed(entries)
+        return .success(result)
     }
 
-    private func run(_ arguments: [String]) async -> Result<Data, OnePasswordLookup.Unavailable> {
+    private func run(_ arguments: [String]) async -> Result<Data, Unavailable> {
         if Task.isCancelled { return .failure(.cancelled) }
         switch await runner.run(executable: executable, arguments: arguments, environment: environment, timeout: timeout) {
         case .exited(0, let data): return .success(data)
@@ -394,12 +535,16 @@ public struct OnePasswordImporter<Runner: CommandRunner>: Sendable {
 public enum OnePasswordTrigger: Sendable, Equatable {
     /// Nouveau compte : avant le login privé.
     case accountAdded
-    /// Une fois au lancement, pour les comptes sans jeton d'un an rangé.
+    /// Une fois au lancement, un seul passage pour tous les comptes.
     case startup
     /// « Importer depuis 1Password ».
     case manual
     /// Le jeton d'un an rangé a reçu un 401.
     case unauthorized
+    /// Resynchronisation, au plus toutes les 6 h.
+    case resync
+    /// Nouveau jeton de compte de service vérifié et rangé.
+    case rotation
 }
 
 /// Ajout d'un compte : jeton importé tout de suite, sinon login privé (une fois).
@@ -410,49 +555,31 @@ public enum AddAccountPlan: Sendable, Equatable {
 
 public enum OnePasswordRules {
     /// Jeton trouvé : il est importé et les quotas s'affichent ; sinon (aucun élément, élément
-    /// invalide, `op` absent ou en échec) le login privé part, sans message bloquant.
+    /// invalide, pas de compte de service, `op` absent ou en échec) le login privé part, sans
+    /// message bloquant.
     public static func planForNewAccount(email: String, lookup: OnePasswordLookup) -> AddAccountPlan {
         if case .found(let secret)? = lookup.entry(for: email) { return .importToken(secret) }
         return .privateLogin
     }
 
-    /// Comptes à chercher au lancement : un e-mail plausible, aucun jeton d'un an rangé, et pas déjà
-    /// cherché sans succès lors d'un lancement précédent (`knownMissing`, e-mails normalisés).
-    /// Une liste vide : aucun appel à `op`.
-    public static func startupCandidates(_ accounts: [(id: UUID, email: String?)], hasYearToken: Set<String>,
-                                         knownMissing: Set<String>) -> [UUID] {
-        accounts.compactMap { account in
-            guard let email = account.email, EmailIdentity.isPlausible(email) else { return nil }
-            let key = EmailIdentity.normalize(email)
-            return hasYearToken.contains(key) || knownMissing.contains(key) ? nil : account.id
-        }
-    }
-
-    /// Mise à jour des e-mails cherchés sans succès : un e-mail sans élément (ou à l'élément
-    /// invalide) y entre, un e-mail trouvé en sort. Un passage indisponible ne change rien (il sera
-    /// retenté au prochain lancement).
-    public static func updatedMissing(_ current: Set<String>, lookup: OnePasswordLookup) -> Set<String> {
-        guard case .completed(let entries) = lookup else { return current }
-        var next = current
-        for (email, entry) in entries {
-            switch entry {
-            case .found: next.remove(email)
-            case .notFound, .invalid: next.insert(email)
-            }
-        }
-        return next
-    }
-
-    /// Après un 401, un jeton identique à celui qui vient d'être refusé n'est pas réimporté.
+    /// Un geste explicite (ajout, import) range toujours le jeton trouvé. Un passage automatique
+    /// ne réécrit le trousseau que si le jeton a changé : jamais le même jeton (refusé ou non).
     public static func shouldReplace(current: String?, with secret: YearTokenSecret, trigger: OnePasswordTrigger) -> Bool {
-        guard trigger == .unauthorized else { return true }
-        return current.flatMap(YearToken.sanitize) != secret.value
+        switch trigger {
+        case .manual, .accountAdded: return true
+        case .startup, .unauthorized, .resync, .rotation: return current.flatMap(YearToken.sanitize) != secret.value
+        }
+    }
+
+    /// Resynchronisation due : jamais faite, ou la dernière date d'au moins 6 h.
+    public static func resyncDue(last: Date?, now: Date) -> Bool {
+        guard let last else { return true }
+        return now.timeIntervalSince(last) >= OnePassword.resyncInterval
     }
 }
 
 /// Après un 401 du jeton d'un an : un seul passage `op` par compte, jusqu'à ce qu'une lecture
-/// réussisse ou qu'un nouveau jeton soit rangé. Le jeton refusé reste sinon refusé toutes les
-/// 15 min sans redemander d'autorisation à 1Password.
+/// réussisse ou qu'un nouveau jeton soit rangé.
 public struct UnauthorizedImportGuard: Sendable, Equatable {
     public private(set) var attempted: Set<UUID> = []
 
@@ -466,5 +593,30 @@ public struct UnauthorizedImportGuard: Sendable, Equatable {
     /// Lecture réussie ou nouveau jeton rangé : un prochain 401 pourra relancer un passage.
     public mutating func reset(_ id: UUID) {
         attempted.remove(id)
+    }
+}
+
+/// Compte-rendu sans secret d'un jeton de compte de service vérifié.
+public struct ServiceAccountReport: Sendable, Equatable {
+    /// Noms des coffres visibles.
+    public var vaults: [String]
+    /// Nombre de jetons d'un an valables trouvés (un par e-mail).
+    public var tokenCount: Int
+    /// Comptes suivis qui ont un jeton dans 1Password.
+    public var matched: [String]
+    /// Comptes suivis sans jeton dans 1Password.
+    public var withoutToken: [String]
+    /// E-mails présents dans 1Password mais pas suivis : à proposer, jamais ajoutés seuls.
+    public var untracked: [String]
+
+    public static func make(scan: OnePasswordScan, trackedEmails: [String]) -> ServiceAccountReport {
+        let tracked = trackedEmails.filter(EmailIdentity.isPlausible)
+        let trackedKeys = Set(tracked.map(EmailIdentity.normalize))
+        return ServiceAccountReport(
+            vaults: scan.vaults.map(\.name).sorted(),
+            tokenCount: scan.tokens.count,
+            matched: tracked.filter { scan.tokens[EmailIdentity.normalize($0)] != nil }.sorted(),
+            withoutToken: tracked.filter { scan.tokens[EmailIdentity.normalize($0)] == nil }.sorted(),
+            untracked: scan.tokens.keys.filter { !trackedKeys.contains($0) }.sorted())
     }
 }

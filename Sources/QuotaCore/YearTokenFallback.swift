@@ -56,7 +56,8 @@ public enum RateLimitHeaderDecoder {
     }
 }
 
-/// Requête minimale : un jeton de sortie, Haiku, pour lire les en-têtes de quota.
+/// Requête minimale : `max_tokens: 0` (aucun jeton de sortie), Haiku, pour lire les en-têtes de quota.
+/// `count_tokens` et `/v1/models` ne renvoient aucun en-tête de quota ; `/api/oauth/usage` refuse ce jeton.
 public struct InferenceProbeClient: Sendable {
     public static let endpoint = URL(string: "https://api.anthropic.com/v1/messages")!
     public static let model = "claude-haiku-5-5"
@@ -72,7 +73,7 @@ public struct InferenceProbeClient: Sendable {
     public static func body() -> Data {
         let payload: [String: Any] = [
             "model": model,
-            "max_tokens": 1,
+            "max_tokens": 0,
             "system": system,
             "messages": [["role": "user", "content": "ok"]],
         ]
