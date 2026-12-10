@@ -85,5 +85,7 @@ enum SettingsKey {
     static let refreshMinutes = "refreshMinutes"
     static let notifyEnabled = "notifyEnabled"
     static let notifiedKeys = "notifiedKeys"
+    /// E-mails (normalisés) dont le jeton d'un an vient de 1Password. Aucun secret.
+    static let onePasswordEmails = "onePasswordEmails"
 }
 #endif

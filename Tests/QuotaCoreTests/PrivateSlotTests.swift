@@ -249,7 +249,7 @@ struct ProbeTransport: HTTPTransport {
 @Test func inferenceProbeIsMinimal() throws {
     let body = try JSONSerialization.jsonObject(with: InferenceProbeClient.body()) as? [String: Any]
     #expect(body?["model"] as? String == "claude-haiku-5-5")
-    #expect(body?["max_tokens"] as? Int == 1)
+    #expect(body?["max_tokens"] as? Int == 0)
     #expect(body?["system"] as? String == "You are Claude Code, Anthropic's official CLI for Claude.")
     let messages = body?["messages"] as? [[String: Any]]
     #expect(messages?.count == 1)
