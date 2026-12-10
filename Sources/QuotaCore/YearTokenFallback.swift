@@ -30,8 +30,12 @@ public enum RateLimitHeaderDecoder {
     public static func decode(headers: [String: String]) -> UsageSnapshot? {
         var lowered: [String: String] = [:]
         for (key, value) in headers { lowered[key.lowercased()] = value.trimmingCharacters(in: .whitespaces) }
-        let session = window(lowered, key: "5h", kind: .session, label: "session")
+        var session = window(lowered, key: "5h", kind: .session, label: "session")
         let weekly = window(lowered, key: "7d", kind: .weekly, label: "weekly")
+        // Pas de fenêtre 5 h ouverte (en-têtes 7 j seuls, statut allowed) : session à 0 % sans reset.
+        if session == nil, weekly != nil, lowered[prefix + "status"]?.lowercased() == "allowed" {
+            session = QuotaWindow(kind: .session, label: "session", percent: 0, resetsAt: nil)
+        }
         guard session != nil || weekly != nil else { return nil }
         return UsageSnapshot(session: session, weekly: weekly)
     }

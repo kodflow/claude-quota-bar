@@ -462,3 +462,14 @@ struct ProbeTransport: HTTPTransport {
     #expect(decoded == accounts[0])
     #expect(String(decoding: data, as: UTF8.self).contains("\"email\""))
 }
+
+@Test func ratelimitHeadersWithoutOpenFiveHourWindowGiveZeroSession() {
+    let snapshot = RateLimitHeaderDecoder.decode(headers: [
+        "anthropic-ratelimit-unified-7d-utilization": "0.3",
+        "anthropic-ratelimit-unified-7d-reset": "1800500000",
+        "anthropic-ratelimit-unified-status": "allowed",
+    ])
+    #expect(snapshot?.session?.percent == 0)
+    #expect(snapshot?.session?.resetsAt == nil)
+    #expect(snapshot?.weekly?.percent == 30)
+}
