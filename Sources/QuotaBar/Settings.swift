@@ -87,7 +87,5 @@ enum SettingsKey {
     static let notifiedKeys = "notifiedKeys"
     /// E-mails (normalisés) dont le jeton d'un an vient de 1Password. Aucun secret.
     static let onePasswordEmails = "onePasswordEmails"
-    /// E-mails (normalisés) cherchés dans 1Password sans succès : pas de nouvelle demande au lancement.
-    static let onePasswordMissing = "onePasswordMissing"
 }
 #endif

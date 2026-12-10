@@ -907,7 +907,7 @@ enum AccountMenu {
         let connection = model.connectionState(id)
         menu.addItem(ClosureMenuItem(connection == .needsConnect ? "Connecter…" : "Reconnecter…") { model.presentConnect(id) })
         menu.addItem(ClosureMenuItem("Modifier l'e-mail…") { model.presentEditEmail(id) })
-        if model.accounts.first(where: { $0.id == id })?.email != nil, !model.isDemo {
+        if model.accounts.first(where: { $0.id == id })?.email != nil, !model.isDemo, model.hasServiceAccount {
             // Un passage déjà en cours n'est pas doublé : celui-ci attend son tour.
             menu.addItem(ClosureMenuItem("Importer depuis 1Password") { model.importFromOnePassword([id]) })
         }

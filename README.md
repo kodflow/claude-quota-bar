@@ -102,7 +102,7 @@ make app && open QuotaBar.app
   setup-token` dans l'élément de trousseau de l'app `io.github.kodflow.claude-quota-bar.token`
   (compte = e-mail). Ce jeton n'a que `user:inference` : usage et profil lui sont refusés. Quand
   l'emplacement privé ne donne rien, l'app lit 5 h et semaine dans les en-têtes
-  `anthropic-ratelimit-unified-*` d'un `POST /v1/messages` minimal (Haiku, 1 jeton de sortie),
+  `anthropic-ratelimit-unified-*` d'un `POST /v1/messages` minimal (Haiku, `max_tokens: 0`, aucun jeton de sortie),
   au plus une fois toutes les 15 min par compte, et affiche « détail par modèle indisponible ».
 - **Identité** : le libellé d'un compte est son e-mail. Un instantané n'est affiché que lié à
   l'e-mail du compte ; il n'est écrit dans `status.json` (champ `verifiedEmail`) et ne sert
@@ -147,6 +147,8 @@ Engrenage du popover > « Réglages… » : une petite section repliable s'affic
   d'un an de ce compte dans l'élément de trousseau de l'app. Le jeton n'est jamais affiché.
   « Importer depuis 1Password » fait la même chose depuis 1Password, pour le compte choisi ou,
   sans choix, pour tous les comptes qui ont un e-mail.
+- **Jeton de compte de service 1Password** : champ masqué, « Tester et ranger » (voir
+  [1Password](#1password)).
 - **Notifier à 80 % et 95 %** : désactivé par défaut. Notification macOS locale (aucun
   réseau, aucun courriel), une seule fois par fenêtre et par reset ; si les deux seuils sont
   franchis d'un coup, seul le plus haut part. La permission n'est demandée qu'à l'activation.
@@ -156,42 +158,71 @@ Engrenage du popover > « Réglages… » : une petite section repliable s'affic
 ## 1Password
 
 Le jeton d'un an d'un compte peut venir de 1Password au lieu d'être collé. L'app passe par la CLI
-`op` (cherchée dans `/opt/homebrew/bin/op`, `/usr/local/bin/op`, puis le PATH du shell de login)
-et par l'intégration de l'app 1Password (Réglages de 1Password > Développeur > « Intégrer avec la
-CLI 1Password »).
+`op` (cherchée dans `/opt/homebrew/bin/op`, `/usr/local/bin/op`, puis le PATH du shell de login) et
+par un **compte de service 1Password** : ni Touch ID, ni intégration de l'app 1Password, ni
+autorisation qui expire.
 
-**Convention de l'élément** : catégorie API Credential, tag `quotabar`, champ texte `email` =
-e-mail du compte Claude, jeton `claude setup-token` (`sk-ant-oat…`, scope `user:inference`) dans
-le champ `credential`. Le titre est libre : l'app ne s'en sert pas. Si plusieurs éléments portent
-le même e-mail, le plus récemment modifié l'emporte. Un champ `credential` qui n'est pas un jeton
-`sk-ant-oat…` est ignoré.
+### Mise en place
 
-**Recherche** : `op item list --tags quotabar --format json`, puis, élément par élément,
-`op item get <id> --vault <coffre> --fields label=email --format json` (seul le champ `email`
-sort d'`op`), jusqu'à trouver chaque e-mail cherché (comparé sans casse) ; enfin
-`op read op://<coffre>/<élément>/credential`. Les sorties d'`op` ne sont lues qu'en mémoire,
-jamais journalisées, affichées ni écrites. Le jeton est rangé dans l'élément de trousseau de l'app
-(`io.github.kodflow.claude-quota-bar.token`, compte = e-mail), comme un jeton collé ; l'app ne
-relit plus 1Password ensuite.
+1. Créer un coffre dédié (par exemple « QuotaBar ») et y ranger les jetons (voir la convention).
+2. Créer un compte de service qui ne lit que ce coffre :
 
-**Quand l'app appelle `op`** (jamais dans la boucle de lecture) :
+   ```sh
+   op service-account create QuotaBar --vault QuotaBar:read_items
+   ```
+
+3. Coller le jeton affiché (`ops_…`) dans Réglages > « Jeton de compte de service 1Password », puis
+   « Tester et ranger ». L'app le teste avant de le ranger : `op whoami` doit répondre
+   `SERVICE_ACCOUNT`, puis `op vault list` et la recherche des jetons. En cas de réussite, le jeton
+   est rangé dans l'élément de trousseau de l'app `io.github.kodflow.claude-quota-bar.op-service-account`
+   (compte `QuotaBar`, même ACL que le jeton d'un an ; il remplace l'ancien), un compte-rendu sans
+   secret s'affiche (coffres visibles, nombre de jetons trouvés, comptes associés, comptes sans
+   jeton, e-mails non suivis avec « Ajouter ce compte », jamais d'ajout silencieux), et l'import
+   repart aussitôt pour tous les comptes. En cas d'échec, rien n'est remplacé. Même geste pour une
+   rotation du jeton.
+
+Le jeton du compte de service n'est passé à `op` que dans `OP_SERVICE_ACCOUNT_TOKEN`, dans
+l'environnement du processus (jamais en argument), sans `OP_ACCOUNT` ni `OP_SESSION_*`. Sans
+jeton rangé, l'app n'appelle jamais `op` : l'ajout d'un compte passe au login privé et les
+réglages l'indiquent.
+
+### Convention de l'élément
+
+Catégorie API Credential, tag `quotabar`, champ texte `email` = e-mail du compte Claude, jeton
+`claude setup-token` (`sk-ant-oat…`, scope `user:inference`) dans le champ `credential`. Le titre
+est libre. Un élément API Credential sans tag est aussi retenu si son champ `email` est présent et
+que son `credential` est un jeton `sk-ant-oat…`. Si plusieurs éléments portent le même e-mail, le
+plus récemment modifié (`updated_at`) l'emporte.
+
+### Recherche
+
+Aucun chemin en dur : `op vault list`, puis `op item list --vault <id>` pour chaque coffre visible,
+puis `op item get <id> --vault <coffre> --fields label=email` (seul le champ `email` sort de cet
+appel), jusqu'à trouver chaque e-mail cherché (comparé sans casse) ; enfin l'app construit
+`op://<coffre>/<élément>/credential` pour `op read`. Les sorties d'`op` ne sont lues qu'en
+mémoire, jamais journalisées, affichées ni écrites. Le jeton est rangé dans l'élément de trousseau
+de l'app (`io.github.kodflow.claude-quota-bar.token`, compte = e-mail), comme un jeton collé.
+
+### Quand l'app appelle `op`
+
+Les comptes de service ont des quotas de requêtes horaires et journaliers : jamais dans la boucle
+de lecture des quotas, seulement
 
 - à l'ajout d'un compte : jeton trouvé, il est importé et les quotas 5 h et semaine s'affichent
   aussitôt ; sinon le login privé part, une fois ;
-- une fois au lancement, en un seul passage pour tous les comptes sans jeton d'un an rangé. Un
-  e-mail sans élément valable est retenu (`UserDefaults`, clé `onePasswordMissing`, aucun secret)
-  et n'est plus cherché aux lancements suivants ; « Importer depuis 1Password » le recherche ;
+- au lancement, en un seul passage pour tous les comptes ;
+- au plus toutes les 6 h, pour capter un jeton remplacé dans 1Password ;
 - sur « Importer depuis 1Password » (Réglages, ou menu `…` du compte) ;
 - quand le jeton d'un an rangé reçoit un 401 : un seul passage par compte, jusqu'à la prochaine
-  lecture réussie ou au prochain jeton rangé ; un jeton identique au jeton refusé n'est pas
-  réimporté.
+  lecture réussie ou au prochain jeton rangé ;
+- à la validation d'un jeton de compte de service.
 
-**Autorisation à approuver** : chaque passage peut ouvrir la demande d'autorisation de 1Password
-(Touch ID ou mot de passe) ; elle vaut environ 10 min d'inactivité. Chaque appel a 60 s pour
-répondre, puis `op` reçoit SIGTERM. `op` absent, refus ou délai dépassé : aucun message bloquant,
-l'ajout d'un compte passe au login privé (le geste explicite affiche la cause dans les réglages).
+Un passage automatique ne réécrit jamais un jeton identique dans le trousseau. Chaque appel a 60 s,
+puis `op` reçoit SIGTERM. `op` absent ou en échec : aucun message bloquant.
 
-**Identité** : un jeton d'un an n'a pas le scope profil. La correspondance repose sur le champ
-`email` de l'élément ; le compte affiche « Jeton 1Password, identité non vérifiée ». La connexion
-privée, quand elle existe, reste prioritaire (détail par modèle, identité vérifiée) ; le jeton sert
-de source sans elle, et de filet ensuite.
+### Identité
+
+Un jeton d'un an n'a pas le scope profil. La correspondance repose sur le champ `email` de
+l'élément ; le compte affiche « Jeton 1Password, identité non vérifiée ». La connexion privée,
+quand elle existe, reste prioritaire (détail par modèle, identité vérifiée) ; le jeton sert de
+source sans elle, et de filet ensuite.

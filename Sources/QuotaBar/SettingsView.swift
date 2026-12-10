@@ -10,6 +10,8 @@ struct SettingsSection: View {
     @State private var tokenAccount: UUID?
     /// Jeton collé : jamais affiché, effacé dès qu'il est rangé.
     @State private var pastedToken = ""
+    /// Jeton de compte de service collé : jamais affiché, effacé dès l'envoi.
+    @State private var pastedServiceToken = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -58,6 +60,8 @@ struct SettingsSection: View {
             }
 
             yearTokenField
+
+            serviceAccountField
         }
         .font(.system(size: 12))
         .toggleStyle(.switch)
@@ -66,6 +70,64 @@ struct SettingsSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Palette.surface))
         .onAppear { loginItem.refresh() }
+    }
+
+    /// « Jeton de compte de service 1Password » : collé, TESTÉ avant d'être rangé (rotation). Jamais
+    /// affiché ; compte-rendu sans secret, avec « Ajouter ce compte » pour un e-mail non suivi.
+    @ViewBuilder
+    private var serviceAccountField: some View {
+        if !model.isDemo {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Jeton de compte de service 1Password")
+                Text(model.hasServiceAccount ? "Compte de service configuré : import 1Password actif."
+                                             : "Aucun jeton de compte de service : import 1Password désactivé.")
+                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                HStack(spacing: 6) {
+                    SecureField("ops_…", text: $pastedServiceToken)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Tester et ranger") {
+                        model.installServiceAccount(pastedServiceToken)
+                        pastedServiceToken = ""
+                    }
+                    .disabled(model.onePasswordBusy || ServiceAccountToken(pastedServiceToken) == nil)
+                }
+                if let message = model.serviceAccountMessage {
+                    Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let report = model.serviceAccountReport {
+                    serviceAccountReportView(report)
+                }
+                if let message = model.onePasswordMessage {
+                    Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func serviceAccountReportView(_ report: ServiceAccountReport) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Coffres visibles : \(report.vaults.isEmpty ? "aucun" : report.vaults.joined(separator: ", "))")
+            Text("Jetons d'un an trouvés : \(report.tokenCount)")
+            if !report.matched.isEmpty {
+                Text("Comptes associés : \(report.matched.joined(separator: ", "))")
+            }
+            if !report.withoutToken.isEmpty {
+                Text("Comptes sans jeton : \(report.withoutToken.joined(separator: ", "))")
+            }
+            ForEach(report.untracked, id: \.self) { email in
+                HStack(spacing: 6) {
+                    Text("Non suivi : \(email)").lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Button("Ajouter ce compte") { model.addDiscoveredAccount(email) }
+                        .buttonStyle(.borderless).foregroundStyle(Palette.accent)
+                }
+            }
+        }
+        .font(.system(size: 11))
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     /// « Coller un jeton d'un an » : filet quand la connexion privée ne donne rien. Le jeton est
@@ -107,9 +169,8 @@ struct SettingsSection: View {
                     }
                     .buttonStyle(GlassButtonStyle(fill: Palette.accent.opacity(0.18)))
                     .font(.system(size: 12, weight: .medium))
-                    .disabled(model.onePasswordBusy)
-                    .help("Élément API Credential, tag « quotabar », champ email = e-mail du compte, jeton dans credential. "
-                          + "1Password peut demander une autorisation.")
+                    .disabled(model.onePasswordBusy || !model.hasServiceAccount)
+                    .help("Élément API Credential, tag « quotabar », champ email = e-mail du compte, jeton dans credential.")
                 }
                 if let message = model.yearTokenMessage {
                     Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)

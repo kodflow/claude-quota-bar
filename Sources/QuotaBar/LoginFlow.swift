@@ -122,7 +122,8 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         waiter = Task { [weak self] in
             guard let self else { return }
             // Nouveau compte : un jeton d'un an dans 1Password suffit à afficher les quotas tout de
-            // suite ; sinon (aucun élément, `op` absent ou en échec) le login privé part, une fois.
+            // suite ; sinon (aucun élément, pas de compte de service, `op` absent ou en échec) le login
+            // privé part, une fois.
             if isNew {
                 let lookup = await model.lookupOnePassword(emails: [trimmed])
                 guard self.owns(me) else { return }
@@ -460,7 +461,8 @@ struct LoginView: View {
             switch controller.phase {
             case .naming:
                 Text(controller.target == nil
-                     ? "Un jeton d'un an rangé dans 1Password (tag « quotabar ») est importé s'il existe. Sinon, "
+                     ? "Avec un compte de service 1Password configuré, un jeton d'un an rangé pour cet e-mail est "
+                       + "importé s'il existe. Sinon, "
                        + "QuotaBar crée sa propre connexion Claude : le navigateur s'ouvre sur cet e-mail, autorisez, "
                        + "et l'identité est vérifiée."
                      : "QuotaBar a sa propre connexion Claude pour ce compte, séparée de vos sessions de travail. "
@@ -524,7 +526,7 @@ struct LoginView: View {
 
     private var progressText: String {
         switch controller.phase {
-        case .searchingVault: return "Recherche d'un jeton dans 1Password (approuvez la demande si elle s'affiche)…"
+        case .searchingVault: return "Recherche d'un jeton d'un an dans 1Password…"
         case .queued: return "En attente d'un renouvellement en cours…"
         case .verifying: return "Vérification de l'identité…"
         default: return "Connexion en cours dans le navigateur…"

@@ -98,6 +98,33 @@ actor KeychainReader {
         return data.flatMap { String(data: $0, encoding: .utf8) }.flatMap(YearToken.sanitize)
     }
 
+    /// Jeton du compte de service 1Password (élément de l'app), nil s'il n'y en a pas ou s'il n'a
+    /// pas la forme `ops_…`. Lu par `security` (sans invite si l'élément a été créé par l'outil ou
+    /// par l'app). La valeur n'est jamais journalisée.
+    func readServiceAccountToken() -> ServiceAccountToken? {
+        let service = OnePassword.serviceAccountKeychainService
+        let account = OnePassword.serviceAccountKeychainAccount
+        guard newestService(services: [service], account: account) != nil else { return nil }
+        let data: Data?
+        switch readWithTool(service: service, account: account) {
+        case .success(let value): data = value
+        case .failure(.credentialsNotFound): data = nil
+        case .failure:
+            if case .success(let value) = readWithFramework(service: service, account: account, allowUI: false) {
+                data = value
+            } else {
+                data = nil
+            }
+        }
+        return data.flatMap { String(data: $0, encoding: .utf8) }.flatMap(ServiceAccountToken.init)
+    }
+
+    /// Vrai si un jeton de compte de service est rangé (attributs seulement, sans invite).
+    func hasServiceAccountToken() -> Bool {
+        newestService(services: [OnePassword.serviceAccountKeychainService],
+                      account: OnePassword.serviceAccountKeychainAccount) != nil
+    }
+
     /// Vrai si un jeton d'un an est rangé pour cet e-mail (attributs seulement, sans invite).
     func hasYearToken(email: String) -> Bool {
         newestService(services: [YearToken.keychainService], account: email) != nil
