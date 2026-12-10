@@ -6,8 +6,9 @@ import Foundation
 /// environnement seulement (jamais en argument, jamais journalisé), sans intégration de l'app
 /// 1Password : ni biométrie ni expiration d'autorisation. Aucun chemin en dur : l'app découvre les
 /// coffres visibles (`op vault list`), liste les éléments de chacun (`op item list --vault <id>`),
-/// garde ceux qui portent le tag `quotabar` ou sont de catégorie API Credential, lit leur champ
-/// `email` (`op item get --fields label=email`, le jeton ne sort jamais par là) et construit elle-même
+/// garde ceux qui portent le tag `quotabar` ou sont de catégorie API Credential, lit leur e-mail
+/// (`op item get --format json`, champ repéré par son id : libellé `email`, puis `username`, puis type
+/// e-mail ; la valeur du jeton n'est jamais extraite de cette sortie) et construit elle-même
 /// `op://<coffre>/<élément>/credential` pour `op read`. Un élément sans tag n'est retenu que si son
 /// `credential` est un jeton `sk-ant-oat…`.
 ///
@@ -17,6 +18,9 @@ import Foundation
 public enum OnePassword {
     public static let tag = "quotabar"
     public static let emailField = "email"
+    /// Id (indépendant de la langue) du champ « Nom d'utilisateur » d'un élément standard.
+    public static let usernameFieldID = "username"
+    public static let emailFieldType = "email"
     public static let credentialField = "credential"
     public static let apiCredentialCategory = "API_CREDENTIAL"
     /// Délai par appel, SIGTERM au-delà.
@@ -68,10 +72,11 @@ public enum OnePassword {
         return ["item", "list", "--vault", vaultID, "--format", "json"]
     }
 
-    /// `op item get` réduit au seul champ `email` : la sortie ne contient jamais le jeton.
+    /// `op item get` de l'élément complet, pour reconnaître le champ e-mail par son id. La sortie contient
+    /// aussi le jeton : elle ne sert qu'à `OnePasswordParser.email`, qui n'en extrait jamais la valeur.
     public static func emailArguments(_ item: OnePasswordItem) -> [String]? {
         guard isValidID(item.id), isValidID(item.vaultID) else { return nil }
-        return ["item", "get", item.id, "--vault", item.vaultID, "--fields", "label=\(emailField)", "--format", "json"]
+        return ["item", "get", item.id, "--vault", item.vaultID, "--format", "json"]
     }
 
     /// `op read op://<coffre>/<élément>/credential`, construit à partir des identifiants d'`op`
@@ -179,9 +184,12 @@ public enum OnePasswordParser {
         }
     }
 
-    /// E-mail de l'élément : `op item get --fields label=email --format json` renvoie le champ seul
-    /// (objet), ou une liste de champs ; l'élément complet (`fields`) est aussi accepté. Le libellé
-    /// est comparé sans casse ; seule la valeur du champ `email` est retenue.
+    /// E-mail de l'élément, tiré de `op item get --format json` (élément complet : `fields`) ; un objet
+    /// ou une liste de champs est aussi accepté. Les champs sont reconnus par leur `id`, qui ne dépend
+    /// pas de la langue de l'app 1Password : un élément créé en français garde `username` sous le
+    /// libellé « Nom d'utilisateur ». Ordre : libellé `email` (sans casse), puis id `username`, puis type
+    /// `EMAIL`, à condition que la valeur ressemble à un e-mail. Seules les valeurs de ces champs sont
+    /// lues : celle du champ `credential` (le jeton) n'est jamais extraite, il passe par `op read`.
     public static func email(_ data: Data) -> String? {
         guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
         let fields: [Any]
@@ -192,14 +200,23 @@ public enum OnePasswordParser {
         } else {
             return nil
         }
-        for case let field as [String: Any] in fields {
-            guard let label = field["label"] as? String,
-                  label.trimmingCharacters(in: .whitespaces).lowercased() == OnePassword.emailField,
-                  let value = field["value"] as? String else { continue }
-            let email = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if EmailIdentity.isPlausible(email) { return email }
+        let rules: [([String: Any]) -> Bool] = [
+            { normalized($0["label"]) == OnePassword.emailField },
+            { normalized($0["id"]) == OnePassword.usernameFieldID },
+            { normalized($0["type"]) == OnePassword.emailFieldType },
+        ]
+        for rule in rules {
+            for case let field as [String: Any] in fields where rule(field) {
+                guard let value = field["value"] as? String else { continue }
+                let email = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if EmailIdentity.isPlausible(email) { return email }
+            }
         }
         return nil
+    }
+
+    private static func normalized(_ value: Any?) -> String? {
+        (value as? String)?.trimmingCharacters(in: .whitespaces).lowercased()
     }
 }
 

@@ -191,14 +191,18 @@ réglages l'indiquent.
 Catégorie API Credential, tag `quotabar`, champ texte `email` = e-mail du compte Claude, jeton
 `claude setup-token` (`sk-ant-oat…`, scope `user:inference`) dans le champ `credential`. Le titre
 est libre. Un élément API Credential sans tag est aussi retenu si son champ `email` est présent et
-que son `credential` est un jeton `sk-ant-oat…`. Si plusieurs éléments portent le même e-mail, le
+que son `credential` est un jeton `sk-ant-oat…`. Un élément API Credential standard, créé à la main
+dans l'app 1Password (dans n'importe quelle langue), convient donc : « Nom d'utilisateur » (id
+`username`) = e-mail du compte, jeton dans le champ `credential`. Les champs sont reconnus par leur
+id, pas par leur libellé : e-mail = libellé `email`, sinon `username`, sinon un champ de type e-mail,
+pourvu que la valeur ressemble à une adresse. Si plusieurs éléments portent le même e-mail, le
 plus récemment modifié (`updated_at`) l'emporte.
 
 ### Recherche
 
 Aucun chemin en dur : `op vault list`, puis `op item list --vault <id>` pour chaque coffre visible,
-puis `op item get <id> --vault <coffre> --fields label=email` (seul le champ `email` sort de cet
-appel), jusqu'à trouver chaque e-mail cherché (comparé sans casse) ; enfin l'app construit
+puis `op item get <id> --vault <coffre> --format json` (seul l'e-mail est extrait de cette sortie ;
+la valeur du jeton n'en est jamais lue), jusqu'à trouver chaque e-mail cherché (comparé sans casse) ; enfin l'app construit
 `op://<coffre>/<élément>/credential` pour `op read`. Les sorties d'`op` ne sont lues qu'en
 mémoire, jamais journalisées, affichées ni écrites. Le jeton est rangé dans l'élément de trousseau
 de l'app (`io.github.kodflow.claude-quota-bar.token`, compte = e-mail), comme un jeton collé.

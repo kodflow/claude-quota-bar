@@ -99,14 +99,14 @@ private func importer(_ runner: FakeRunner) -> OnePasswordImporter<FakeRunner> {
 
 // MARK: - Arguments, environnement et analyse
 
-@Test func onePasswordArgumentsNeverAskForTheWholeItem() {
+@Test func onePasswordArguments() {
     #expect(OnePassword.vaultListArguments == ["vault", "list", "--format", "json"])
     #expect(OnePassword.whoamiArguments == ["whoami", "--format", "json"])
     #expect(OnePassword.itemListArguments(vaultID: "vvvv") == ["item", "list", "--vault", "vvvv", "--format", "json"])
     #expect(OnePassword.itemListArguments(vaultID: "a b") == nil)
     let item = OnePasswordItem(id: "aaaaaaaaaaaaaaaaaaaaaaaaaa", vaultID: "vvvvvvvvvvvvvvvvvvvvvvvvvv")
     #expect(OnePassword.emailArguments(item) == ["item", "get", "aaaaaaaaaaaaaaaaaaaaaaaaaa", "--vault",
-                                                 "vvvvvvvvvvvvvvvvvvvvvvvvvv", "--fields", "label=email", "--format", "json"])
+                                                 "vvvvvvvvvvvvvvvvvvvvvvvvvv", "--format", "json"])
     #expect(OnePassword.readArguments(item) == ["read", "op://vvvvvvvvvvvvvvvvvvvvvvvvvv/aaaaaaaaaaaaaaaaaaaaaaaaaa/credential"])
     // Un identifiant inattendu n'entre jamais dans une référence.
     #expect(OnePassword.readArguments(OnePasswordItem(id: "abc/../x", vaultID: "vvvv")) == nil)
@@ -165,6 +165,67 @@ private func importer(_ runner: FakeRunner) -> OnePasswordImporter<FakeRunner> {
     #expect(OnePasswordParser.email(Data(#"{"label":"username","value":"a@example.com"}"#.utf8)) == nil)
     #expect(OnePasswordParser.email(Data(#"{"label":"email","value":"pas une adresse"}"#.utf8)) == nil)
     #expect(OnePasswordParser.email(Data("oops".utf8)) == nil)
+}
+
+/// Élément complet tel que `op item get --format json` le rend ; le jeton est fictif.
+private func fullItem(fields: String) -> Data {
+    Data(#"{"id":"i","title":"t","category":"API_CREDENTIAL","fields":[\#(fields)]}"#.utf8)
+}
+
+@Test func emailIsFoundInAnEnglishItem() {
+    let data = fullItem(fields: #"""
+    {"id":"username","type":"STRING","label":"username","value":"autre@example.com"},
+    {"id":"credential","type":"CONCEALED","label":"credential","value":"\#(fakeToken)"},
+    {"id":"x1","type":"STRING","label":"email","value":"a@example.com"}
+    """#)
+    // Le libellé `email` l'emporte sur l'id `username`.
+    #expect(OnePasswordParser.email(data) == "a@example.com")
+}
+
+@Test func emailIsFoundInAnItemCreatedInFrench() {
+    let data = fullItem(fields: #"""
+    {"id":"username","type":"STRING","label":"Nom d'utilisateur","value":"a@example.com"},
+    {"id":"credential","type":"CONCEALED","label":"identifiant","value":"\#(fakeToken)"}
+    """#)
+    #expect(OnePasswordParser.email(data) == "a@example.com")
+    // Repli sur le type EMAIL quand ni le libellé ni l'id ne conviennent.
+    let typed = fullItem(fields: #"{"id":"zz","type":"EMAIL","label":"Courriel","value":"b@example.com"}"#)
+    #expect(OnePasswordParser.email(typed) == "b@example.com")
+}
+
+@Test func itemWithoutEmailIsIgnored() {
+    let none = fullItem(fields: #"""
+    {"id":"credential","type":"CONCEALED","label":"credential","value":"\#(fakeToken)"},
+    {"id":"notesPlain","type":"STRING","label":"notes","value":"a@example.com"}
+    """#)
+    #expect(OnePasswordParser.email(none) == nil)
+    // Un « Nom d'utilisateur » qui n'est pas un e-mail ne passe pas.
+    let login = fullItem(fields: #"{"id":"username","type":"STRING","label":"Nom d'utilisateur","value":"florent"}"#)
+    #expect(OnePasswordParser.email(login) == nil)
+    // Le jeton n'est jamais pris pour un e-mail.
+    let tokenOnly = fullItem(fields: #"{"id":"credential","label":"email","type":"CONCEALED","value":"\#(fakeToken)"}"#)
+    #expect(OnePasswordParser.email(tokenOnly) == nil)
+}
+
+@Test func frenchItemIsDiscoveredEndToEnd() async {
+    let french = fullItem(fields: #"""
+    {"id":"username","type":"STRING","label":"Nom d'utilisateur","value":"fr@example.com"},
+    {"id":"credential","type":"CONCEALED","label":"identifiant","value":"\#(fakeToken)"}
+    """#)
+    let item = #"[{"id":"gggggggggggggggggggggggggg","title":"t","vault":{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"QuotaBar"},"category":"API_CREDENTIAL","updated_at":"2026-12-01T10:00:00Z"}]"#
+    let runner = FakeRunner { args in
+        switch (args.first, args.count > 1 ? args[1] : "") {
+        case ("whoami", _): return ok(#"{"user_type":"SERVICE_ACCOUNT"}"#)
+        case ("vault", "list"): return ok(#"[{"id":"vvvvvvvvvvvvvvvvvvvvvvvvvv","name":"QuotaBar"}]"#)
+        case ("item", "list"): return ok(item)
+        case ("item", "get"): return .exited(status: 0, stdout: french)
+        case ("read", _): return ok(fakeToken + "\n")
+        default: return .exited(status: 1, stdout: Data())
+        }
+    }
+    let lookup = await importer(runner).lookup(emails: ["fr@example.com"])
+    #expect(lookup.entry(for: "fr@example.com") == .found(YearTokenSecret(fakeToken)!))
+    #expect(runner.calls.contains(["read", "op://vvvvvvvvvvvvvvvvvvvvvvvvvv/gggggggggggggggggggggggggg/credential"]))
 }
 
 @Test func yearTokenSecretIsValidatedAndNeverPrinted() {
