@@ -229,6 +229,25 @@ public enum ActiveAccountResolver {
         let service = KeychainNaming.defaultActiveService(home: home)
         return accounts.first { $0.keychainServices(home: home).contains(service) }
     }
+
+    /// Comme `resolve`, mais l'identité réellement connectée dans l'emplacement actif (e-mail de
+    /// `identity.json`) prime : si elle correspond, sans casse, à un autre compte suivi, c'est ce
+    /// compte qui est actif. Sans e-mail ou avec un e-mail inconnu : résolution par slug.
+    public static func resolve(accounts: [AccountConfig], activeSlug: String?, activeIdentityEmail: String?, home: String) -> AccountConfig? {
+        if let wanted = activeIdentityEmail?.trimmingCharacters(in: .whitespaces).lowercased(), !wanted.isEmpty,
+           let match = accounts.first(where: { $0.email?.trimmingCharacters(in: .whitespaces).lowercased() == wanted }) {
+            return match
+        }
+        return resolve(accounts: accounts, activeSlug: activeSlug, home: home)
+    }
+
+    /// E-mail écrit dans `<usageRoot>/<slug>/identity.json`, nil si absent ou illisible.
+    public static func identityEmail(usageRoot: String, slug: String?) -> String? {
+        guard let slug else { return nil }
+        let path = ((usageRoot as NSString).appendingPathComponent(slug) as NSString).appendingPathComponent(IdentityRecord.fileName)
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return (try? IdentityRecord.decode(data))?.email
+    }
 }
 
 /// Découverte des dossiers de configuration candidats : `~/.claude` et `~/.claude-*`.

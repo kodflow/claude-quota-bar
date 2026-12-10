@@ -413,6 +413,12 @@ struct FakeTransport: HTTPTransport {
     #expect(ActiveAccountResolver.resolve(accounts: [pro, principal], activeSlug: nil, home: home) == principal)
     #expect(ActiveAccountResolver.resolve(accounts: [pro, principal], activeSlug: "pro", home: home) == pro)
     #expect(ActiveAccountResolver.resolve(accounts: [pro, principal], activeSlug: "inconnu", home: home) == nil)
+    // Identité connectée dans l'emplacement actif : elle prime, sans casse ; inconnue ou absente : slug.
+    var gmail = principal
+    gmail.email = "Someone@Example.com"
+    #expect(ActiveAccountResolver.resolve(accounts: [pro, gmail], activeSlug: "pro", activeIdentityEmail: "someone@example.com", home: home) == gmail)
+    #expect(ActiveAccountResolver.resolve(accounts: [pro, gmail], activeSlug: "pro", activeIdentityEmail: "autre@example.com", home: home) == pro)
+    #expect(ActiveAccountResolver.resolve(accounts: [pro, gmail], activeSlug: "pro", activeIdentityEmail: nil, home: home) == pro)
     try file.clear()
     #expect(file.read() == nil)
 }

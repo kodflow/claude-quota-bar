@@ -185,9 +185,11 @@ final class AccountsModel: ObservableObject {
 
     // MARK: - Compte actif
 
-    /// Le compte actif : slug de `~/.claude-usage/active`, sinon l'entrée par défaut de `super-claude`.
+    /// Le compte actif : le compte dont l'e-mail est connecté dans l'emplacement actif, sinon le slug de `~/.claude-usage/active`, sinon l'entrée par défaut de `super-claude`.
     var activeAccount: AccountConfig? {
-        ActiveAccountResolver.resolve(accounts: accounts, activeSlug: activeSlug, home: home)
+        ActiveAccountResolver.resolve(
+            accounts: accounts, activeSlug: activeSlug,
+            activeIdentityEmail: ActiveAccountResolver.identityEmail(usageRoot: usageRoot, slug: activeSlug), home: home)
     }
 
     /// Les autres comptes, du plus urgent au moins urgent ; ceux sans données à la fin.
