@@ -283,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: StatusPanelController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        EditMenu.install()
         let model = AccountsModel()
         self.model = model
         let controller = StatusPanelController(model: model)
