@@ -160,10 +160,8 @@ struct MenuContent: View {
             }
 
             VStack(alignment: .leading, spacing: Self.spacing) {
-                if let mismatch = model.activeMismatch {
-                    Label(mismatch, systemImage: "person.crop.circle.badge.exclamationmark")
-                        .font(.system(size: 11)).foregroundStyle(Palette.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                if let issue = model.activeSlotIssue {
+                    SlotIssueView(model: model, issue: issue)
                 }
                 if let error = model.switchError ?? model.lastStoreError {
                     Text(error).font(.system(size: 11)).foregroundStyle(Palette.red)
@@ -585,7 +583,59 @@ struct AccountCard: View {
                     AccountMenu.make(model: model, id: account.id).popUp(below: anchor)
                 }
             }
+            // Le compte réellement connecté vient d'un autre emplacement que le sien.
+            if let slug = model.activeSlug, slug != account.slug {
+                Text("via l'emplacement \(slug)")
+                    .font(.system(size: 11)).foregroundStyle(Palette.orange)
+                    .lineLimit(1).truncationMode(.middle)
+            }
         }
+    }
+}
+
+/// Problème de l'emplacement de session actif, avec « Réparer » / « Connecter » (login de
+/// `claude` dans cet emplacement, fenêtre privée) et « Suivre ce compte » pour un compte non suivi.
+struct SlotIssueView: View {
+    @ObservedObject var model: AccountsModel
+    let issue: SessionSlotIssue
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(issue.message, systemImage: "person.crop.circle.badge.exclamationmark")
+                .font(.system(size: 11)).foregroundStyle(Palette.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            if issue.repairTitle != nil || issue.followEmail != nil {
+                HStack(spacing: 6) {
+                    if let title = issue.repairTitle {
+                        action(title, help: "Lance claude auth login dans l'emplacement « \(issue.slug) », lien ouvert "
+                               + "en fenêtre privée : connectez-vous avec \(issue.expectedEmail ?? "l'e-mail du compte").") {
+                            model.presentRepair(issue)
+                        }
+                    }
+                    if let email = issue.followEmail, !model.isDemo {
+                        action("Suivre ce compte", help: "Ajoute \(email) aux comptes suivis.") {
+                            model.presentFollow(email: email)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func action(_ title: String, help: String, _ perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .frame(height: AccountRow.headerHeight)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Palette.orange.opacity(0.22)))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.white.opacity(0.12)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Palette.text)
+        .help(help)
     }
 }
 

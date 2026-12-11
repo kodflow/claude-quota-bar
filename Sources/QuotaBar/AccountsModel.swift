@@ -18,8 +18,9 @@ final class AccountsModel: ObservableObject {
     @Published private(set) var activeSlug: String?
     @Published var lastStoreError: String?
     @Published var switchError: String?
-    /// Écart entre le slug de `~/.claude-usage/active` et le compte réellement présent (P4).
-    @Published private(set) var activeMismatch: String?
+    /// Problème de l'emplacement de session nommé par `~/.claude-usage/active` : autre compte,
+    /// compte non suivi, dossier absent, aucune connexion ou connexion expirée (P4).
+    @Published private(set) var activeSlotIssue: SessionSlotIssue?
     /// Résultat du dernier rangement de jeton d'un an.
     @Published var yearTokenMessage: String?
     /// Ligne ouverte en carte détaillée (survol), une seule à la fois.
@@ -358,7 +359,7 @@ final class AccountsModel: ObservableObject {
         activeSlug = activeFile.read()
         expandedID = nil
         // L'avertissement visait l'ancien emplacement : effacé, puis recalculé pour le nouveau.
-        activeMismatch = nil
+        activeSlotIssue = nil
         Task { await checkSessionIdentities() }
     }
 
@@ -376,7 +377,7 @@ final class AccountsModel: ObservableObject {
                 ticks += 1
                 if current != self.activeSlug {
                     self.activeSlug = current
-                    self.activeMismatch = nil
+                    self.activeSlotIssue = nil
                     await self.checkSessionIdentities()
                 } else if ticks % 12 == 0 {
                     await self.checkSessionIdentities()
@@ -388,38 +389,87 @@ final class AccountsModel: ObservableObject {
     /// P4 : pour chaque dossier `~/.claude-usage/<slug>`, l'uuid et l'e-mail du compte présent
     /// dans son emplacement de session, lus par `GET /api/oauth/profile` (lecture seule, Bearer),
     /// avec un cache `{service, date de modification}`. Écrit `identity.json` (non secret) dans le
-    /// dossier et signale un écart pour l'emplacement actif. Un jeton expiré n'est jamais
-    /// renouvelé ici : l'emplacement est simplement ignoré jusqu'à ce qu'une session le renouvelle.
+    /// dossier et diagnostique l'emplacement actif en premier (une bascule l'affiche tout de
+    /// suite). Un jeton expiré n'est jamais renouvelé ici.
     func checkSessionIdentities() async {
         guard !isDemo else { return }
         let fm = FileManager.default
         let slugs = ((try? fm.contentsOfDirectory(atPath: usageRoot)) ?? []).filter { name in
             var isDir: ObjCBool = false
             let path = (usageRoot as NSString).appendingPathComponent(name)
-            return !name.hasPrefix(".") && fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+            return !name.hasPrefix(".") && name != "active" && fm.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
         }
         let active = activeSlug
-        var mismatch: String?
-        for slug in slugs.sorted() {
-            let dir = managedDir(slug: slug)
-            let service = KeychainNaming.service(forSecureStorageDir: dir)
-            guard let modified = await keychain.modificationDate(service: service) else { continue }
-            let key = ProfileCache.Key(service: service, modifiedAt: modified)
-            var profile = profileCache.profile(for: key)
-            if profile == nil, case .success(let creds) = await keychain.readService(service, allowUI: false),
-               !creds.isExpired(at: Date()), case .success(let fetched) = await profileClient.fetch(token: creds.accessToken) {
-                profileCache.store(fetched, for: key)
-                profile = fetched
-                try? IdentityRecord(email: fetched.email, uuid: fetched.uuid, checkedAt: Date()).write(toDir: dir)
-            }
-            if slug == active, let profile {
-                let expected = accounts.first(where: { $0.slug == slug })?.email
-                mismatch = ActiveIdentity.mismatch(slug: slug, expectedEmail: expected, found: profile)
-            }
+        if let active {
+            let issue = await diagnoseSessionSlot(slug: active, active: true)
+            // Un contrôle commencé avant une bascule ne publie rien pour l'ancien emplacement.
+            if activeSlug == active, issue != activeSlotIssue { activeSlotIssue = issue }
+        } else if activeSlotIssue != nil {
+            activeSlotIssue = nil
         }
-        // Un contrôle commencé avant une bascule ne publie rien pour l'ancien emplacement.
-        guard activeSlug == active else { return }
-        if mismatch != activeMismatch { activeMismatch = mismatch }
+        for slug in slugs.sorted() where slug != active {
+            let dir = managedDir(slug: slug)
+            let service = SessionSlot.service(forDir: dir)
+            guard let modified = await keychain.modificationDate(service: service) else { continue }
+            _ = await sessionProfile(dir: dir, service: service, modified: modified, credentials: nil)
+        }
+    }
+
+    /// Diagnostic d'un emplacement de session : dossier, identifiants, compte présent.
+    func diagnoseSessionSlot(slug: String, active: Bool) async -> SessionSlotIssue? {
+        let dir = managedDir(slug: slug)
+        var isDir: ObjCBool = false
+        let dirExists = FileManager.default.fileExists(atPath: dir, isDirectory: &isDir) && isDir.boolValue
+        let service = SessionSlot.service(forDir: dir)
+        let modified = await keychain.modificationDate(service: service)
+        let read: Result<OAuthCredentials, AccountError> = modified == nil
+            ? .failure(.credentialsNotFound) : await keychain.readService(service, allowUI: false)
+        let credentials = SessionCredentialState(read)
+        var found: OAuthProfile?
+        if let modified, case .success(let creds) = read {
+            found = await sessionProfile(dir: dir, service: service, modified: modified, credentials: creds)
+        }
+        let expected = accounts.first(where: { $0.slug == slug })?.email
+        let state = SessionSlotDiagnosis.diagnose(slug: slug, expectedEmail: expected, dirExists: dirExists,
+                                                  credentials: credentials, found: found,
+                                                  trackedEmails: accounts.compactMap(\.email), now: Date())
+        return SessionSlotDiagnosis.issue(slug: slug, state: state, expectedEmail: expected, active: active)
+    }
+
+    /// Profil du compte présent dans un emplacement de session : cache, sinon
+    /// `GET /api/oauth/profile` avec un jeton encore valide (écrit alors `identity.json`), sinon
+    /// `identity.json` s'il a été écrit après la dernière modification de l'entrée.
+    private func sessionProfile(dir: String, service: String, modified: Date, credentials: OAuthCredentials?) async -> OAuthProfile? {
+        let key = ProfileCache.Key(service: service, modifiedAt: modified)
+        if let cached = profileCache.profile(for: key) { return cached }
+        var creds = credentials
+        if creds == nil, case .success(let read) = await keychain.readService(service, allowUI: false) { creds = read }
+        if let creds, !creds.isExpired(at: Date()), case .success(let fetched) = await profileClient.fetch(token: creds.accessToken) {
+            profileCache.store(fetched, for: key)
+            try? IdentityRecord(email: fetched.email, uuid: fetched.uuid, checkedAt: Date()).write(toDir: dir)
+            return fetched
+        }
+        let path = (dir as NSString).appendingPathComponent(IdentityRecord.fileName)
+        if let data = FileManager.default.contents(atPath: path), let record = try? IdentityRecord.decode(data),
+           record.checkedAt >= modified {
+            return OAuthProfile(email: record.email, uuid: record.uuid)
+        }
+        return nil
+    }
+
+    /// « Réparer » a abouti : `claude` a connecté le bon compte dans l'emplacement de session.
+    func sessionSlotRepaired(slug: String, profile: OAuthProfile) {
+        let dir = managedDir(slug: slug)
+        profileCache.invalidate(service: SessionSlot.service(forDir: dir))
+        try? IdentityRecord(email: profile.email, uuid: profile.uuid, checkedAt: Date()).write(toDir: dir)
+        if activeSlotIssue?.slug == slug { activeSlotIssue = nil }
+        Task { await checkSessionIdentities() }
+    }
+
+    /// L'emplacement a changé sans être réparé (autre compte connecté) : nouveau diagnostic.
+    func sessionSlotChanged(slug: String) {
+        profileCache.invalidate(service: SessionSlot.service(forDir: managedDir(slug: slug)))
+        Task { await checkSessionIdentities() }
     }
 
     func reloadActive() {
@@ -427,7 +477,7 @@ final class AccountsModel: ObservableObject {
         let current = activeFile.read()
         guard current != activeSlug else { return }
         activeSlug = current
-        activeMismatch = nil
+        activeSlotIssue = nil
         Task { await checkSessionIdentities() }
     }
 
@@ -1297,6 +1347,20 @@ final class AccountsModel: ObservableObject {
 
     func presentAddAccount() {
         login.present(target: nil)
+    }
+
+    /// « Suivre ce compte » : ajout du compte trouvé dans un emplacement de session, par le
+    /// chemin habituel (1Password, sinon login privé vérifié).
+    func presentFollow(email: String) {
+        guard !accounts.contains(where: { EmailIdentity.same($0.email, email) }) else { return }
+        login.present(target: nil, prefill: email)
+    }
+
+    /// « Réparer » / « Connecter » : `claude auth login` dans l'emplacement de SESSION, pour
+    /// l'e-mail du compte suivi sous ce slug. Seul `claude` écrit l'emplacement.
+    func presentRepair(_ issue: SessionSlotIssue) {
+        guard !isDemo, let email = issue.expectedEmail else { return }
+        login.presentRepair(SessionRepairTarget(slug: issue.slug, dir: managedDir(slug: issue.slug), email: email))
     }
 
     /// « Connecter » / « Reconnecter » : login dans l'emplacement privé du compte.
