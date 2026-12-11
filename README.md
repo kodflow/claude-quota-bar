@@ -14,8 +14,9 @@ déconnecte plus jamais une session.
 - **Prérequis** : macOS 13+ et Swift 6.
 - **Compilation** : `swift test` pour les tests, `make app` pour assembler `QuotaBar.app`.
 - **Données lues** : les identifiants de l'emplacement privé de chaque compte, écrits par
-  `claude` seul et relus via `/usr/bin/security`. L'app n'écrit jamais dans un emplacement
-  de session de Claude Code et n'appelle jamais l'endpoint de jetons OAuth. Les comptes sont
+  `claude` seul et relus via `/usr/bin/security`. L'app n'écrit jamais elle-même dans un
+  emplacement de session de Claude Code (seul « Réparer », sur clic, y lance `claude auth login`)
+  et n'appelle jamais l'endpoint de jetons OAuth. Les comptes sont
   rangés dans `~/Library/Application Support/QuotaBar/`.
 - **Avertissement** : l'app interroge un endpoint non documenté, qui peut changer
   sans préavis.
@@ -79,8 +80,8 @@ make app && open QuotaBar.app
   « Ajouter un compte » demande l'e-mail, cherche d'abord un jeton d'un an dans 1Password
   (voir [1Password](#1password)) et, s'il n'y en a pas, lance d'elle-même le login privé, une
   fois ; « Connecter » lance
-  `claude auth login --claudeai --email <e-mail>` dans cet emplacement : le navigateur, déjà
-  connecté, n'a plus qu'à autoriser. Ensuite `GET /api/oauth/profile` doit renvoyer cet
+  `claude auth login --claudeai --email <e-mail>` dans cet emplacement, lien ouvert en
+  [fenêtre privée](#fenêtre-privée) : on s'y connecte avec cet e-mail, puis on autorise. Ensuite `GET /api/oauth/profile` doit renvoyer cet
   e-mail ; sinon `claude auth logout` dans l'emplacement privé, refus affiché, rien n'est gardé.
 - **Lecture** : `GET /api/oauth/usage` avec le jeton de l'emplacement privé (5 h, semaine,
   semaine par modèle). Les emplacements des sessions ne servent jamais à l'usage.
@@ -110,9 +111,11 @@ make app && open QuotaBar.app
 - **Compte actif réel** : pour chaque dossier `~/.claude-usage/<slug>`, l'app lit (lecture
   seule) le profil du compte présent dans son emplacement de session, avec un cache
   {service, date de modification}, et écrit `identity.json` (e-mail, uuid, date, rien de
-  secret) dans le dossier. Si l'emplacement nommé par `active` contient un autre compte que
-  son slug, l'écart s'affiche en clair. Un jeton de session expiré n'est jamais renouvelé par
-  l'app.
+  secret) dans le dossier. L'emplacement nommé par `active` est diagnostiqué (voir
+  [Réparer l'emplacement de session](#réparer-lemplacement-de-session)). Un jeton de session
+  expiré n'est jamais renouvelé par l'app. La carte « actif dans Claude Code » montre le compte
+  réellement connecté ; s'il vient d'un autre emplacement que le sien, elle l'indique
+  (« via l'emplacement <slug> »).
 - **Bascule** : « Basculer » écrit `~/.claude-usage/active` (sessions lancées ensuite) ; menu
   `…` : « Connecter / Reconnecter… », « Modifier l'e-mail… », « Retirer… » (la connexion
   privée est fermée par `claude auth logout`). Importer un dossier existant reste possible
@@ -131,6 +134,53 @@ make app && open QuotaBar.app
   délais que le vrai survol, sans toucher au pointeur.
 - `QUOTABAR_DEMO_ACCOUNTS=n` (1 à 10, ou `QUOTABAR_DEMO=1` pour 5) charge des comptes fictifs,
   sans appel ni écriture ; `QUOTABAR_FORCE_HOVER=<slug>` ouvre d'office la ligne de ce compte.
+
+## Réparer l'emplacement de session
+
+`super-claude` lance Claude Code avec `CLAUDE_SECURESTORAGE_CONFIG_DIR=~/.claude-usage/<slug>`,
+le slug étant celui de `~/.claude-usage/active`. Un `/login` fait pendant que le navigateur était
+connecté à un autre compte range cet autre compte dans l'emplacement. L'app diagnostique
+l'emplacement actif (`SessionSlotDiagnosis`, testé) au lancement, à chaque bascule, puis toutes les
+minutes, et affiche sous la liste :
+
+| État | Message | Geste |
+|------|---------|-------|
+| autre compte suivi | « L'emplacement actif « slug » contient X, pas Y. » | Réparer |
+| compte non suivi | « … contient X, compte non suivi, pas Y. » | Réparer, Suivre ce compte |
+| dossier absent | « … n'existe pas encore : connectez Y pour le créer. » | Connecter |
+| aucune connexion | « … n'a aucune connexion Claude (jamais connecté ou déconnecté). » | Connecter |
+| connexion expirée | `refreshTokenExpiresAt` passé : « … a expiré : reconnectez Y. » | Connecter |
+
+Un emplacement dont l'identité ne peut pas être lue (jeton d'accès expiré, réseau) ne déclenche
+aucun message, sauf si `identity.json` a été écrit après la dernière modification de l'entrée.
+Basculer vers un compte dont l'emplacement est faux reste possible : le message s'affiche aussitôt.
+
+« Réparer » / « Connecter » lance, par le même sérialiseur que les logins privés,
+`claude auth login --claudeai --email <Y>` avec `CLAUDE_SECURESTORAGE_CONFIG_DIR=~/.claude-usage/<slug>`
+seul (pas de `CLAUDE_CONFIG_DIR`, comme `super-claude`), sans `ANTHROPIC_*` ni
+`CLAUDE_CODE_OAUTH_TOKEN`. C'est `claude` qui écrit son emplacement ; l'app relit ensuite l'entrée
+`Claude Code-credentials-<sha256(dossier)[:8]>` et le profil :
+
+- **Y** : réussite, `identity.json` réécrit, message effacé. Les sessions déjà ouvertes gardent
+  l'ancien compte : il faut les relancer.
+- **un autre compte** (vrai login) : échec explicite, l'emplacement est laissé tel quel (jamais
+  de déconnexion automatique d'une session), « Réessayer » relance.
+- **un simple renouvellement** par une session ouverte sur l'emplacement : l'attente continue.
+- **annulation ou 5 min sans login** : `claude` est arrêté, rien n'est modifié par l'app.
+
+## Fenêtre privée
+
+claude.ai connecte le compte du navigateur : dans une fenêtre normale, le compte déjà connecté
+remplacerait celui demandé. Les deux logins (privé et « Réparer ») donnent donc à `claude` un
+navigateur qui n'ouvre rien : le script `QuotaBar/bin/authorize-browser.sh` range le lien du flux
+automatique (retour sur `localhost`) dans un fichier temporaire privé (`QUOTABAR_AUTHORIZE_FILE`),
+et l'app l'ouvre en fenêtre privée (`PrivateBrowser`, testé) : le navigateur par défaut s'il sait
+le faire, sinon Chrome (`--incognito`), Firefox (`--private-window`), Brave, Edge (`--inprivate`)
+ou Chromium, via `open -n -b <id> --args <option> <lien>`. Sans aucun d'eux (Safari seul), le lien
+s'ouvre dans le navigateur par défaut avec la consigne de se connecter avec le bon e-mail. La
+fenêtre de connexion garde « Ouvrir à nouveau » et « Copier le lien ». Si le script n'a rien
+rangé, le lien affiché par `claude` (flux manuel, extrait de la sortie malgré l'OSC 8 et les
+couleurs ANSI) est ouvert à la place, avec un champ pour coller le code donné par la page.
 
 ## Réglages
 

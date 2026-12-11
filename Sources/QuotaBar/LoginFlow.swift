@@ -4,16 +4,36 @@ import Foundation
 import QuotaCore
 import SwiftUI
 
+/// Emplacement de session à réparer : `claude auth login` y connecte l'e-mail du compte suivi.
+struct SessionRepairTarget: Equatable {
+    let slug: String
+    let dir: String
+    let email: String
+}
+
 /// « Connecter » / « Reconnecter » : `claude auth login --claudeai --email <e-mail>` lancé dans
 /// l'emplacement PRIVÉ du compte (`CLAUDE_CONFIG_DIR` et `CLAUDE_SECURESTORAGE_CONFIG_DIR`), puis
-/// attente de l'entrée trousseau de cet emplacement. Le navigateur, déjà connecté, n'a plus qu'à
-/// autoriser. Ensuite `GET /api/oauth/profile` doit renvoyer l'e-mail du compte ; sinon
-/// `claude auth logout` dans l'emplacement privé, refus, et rien n'est gardé.
+/// attente de l'entrée trousseau de cet emplacement. Ensuite `GET /api/oauth/profile` doit
+/// renvoyer l'e-mail du compte ; sinon `claude auth logout` dans l'emplacement privé, refus, et
+/// rien n'est gardé.
 ///
-/// Les emplacements des sessions de travail ne sont jamais touchés. Un login passe par le même
-/// sérialiseur global que les renouvellements.
+/// « Réparer » : la même commande dans un emplacement de SESSION (`~/.claude-usage/<slug>`, par
+/// `CLAUDE_SECURESTORAGE_CONFIG_DIR` seul, comme `super-claude`), sur geste explicite. C'est
+/// `claude` qui écrit son emplacement ; l'app vérifie le profil et ne déconnecte jamais une
+/// session.
+///
+/// Dans les deux cas `claude` reçoit un navigateur qui n'ouvre rien (`LoginBrowser`) : le lien
+/// d'autorisation qu'il lui passe est rangé dans un fichier privé, puis ouvert par l'app dans une
+/// fenêtre privée, où le compte déjà connecté dans le navigateur ne peut pas remplacer celui
+/// demandé. Le lien affiché dans la sortie sert de repli. Un login passe par le même sérialiseur
+/// global que les renouvellements.
 @MainActor
 final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
+    enum Purpose: Equatable {
+        case privateSlot
+        case sessionRepair(SessionRepairTarget)
+    }
+
     enum Phase: Equatable {
         case naming
         /// Nouveau compte : recherche d'un jeton d'un an dans 1Password avant le login privé.
@@ -31,6 +51,18 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var phase: Phase = .naming
     /// Compte à connecter ; nil pour un nouveau compte.
     @Published private(set) var target: AccountConfig?
+    @Published private(set) var purpose: Purpose = .privateSlot
+    /// Lien d'autorisation ouvert, pour « Ouvrir à nouveau » et « Copier le lien ».
+    @Published private(set) var authorizeURL: URL?
+    @Published private(set) var browserNotice: String?
+    /// Fin de sortie montrée quand le lien n'y est pas reconnu.
+    @Published private(set) var outputHint: String?
+    /// Vrai quand seul le lien affiché (flux manuel) a pu être ouvert : la page donne alors un
+    /// code à coller, transmis à `claude` sur son entrée standard.
+    @Published private(set) var manualFlow = false
+    @Published var manualCode = ""
+    /// Fichier où le script navigateur range le lien du flux automatique.
+    private var captureFile: String?
 
     weak var model: AccountsModel?
     private var window: NSWindow?
@@ -51,21 +83,49 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     var title: String {
+        if case .sessionRepair(let repair) = purpose { return "Réparer l'emplacement « \(repair.slug) »" }
         guard let target else { return "Ajouter un compte" }
         return "Connecter « \(target.label) »"
     }
 
+    var repairTarget: SessionRepairTarget? {
+        if case .sessionRepair(let repair) = purpose { return repair }
+        return nil
+    }
+
     // MARK: - Fenêtre
 
-    func present(target: AccountConfig?) {
-        if isBusy {
-            window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
+    func present(target: AccountConfig?, prefill: String? = nil) {
+        guard !bringToFrontIfBusy() else { return }
+        purpose = .privateSlot
         self.target = target
-        email = target?.email ?? ""
+        email = target?.email ?? prefill ?? ""
         phase = .naming
+        showWindow()
+        // E-mail déjà connu : la connexion part tout de suite.
+        if let known = target?.email, EmailIdentity.isPlausible(known) { start() }
+    }
+
+    /// « Réparer » / « Connecter » sur un emplacement de session : part tout de suite.
+    func presentRepair(_ repair: SessionRepairTarget) {
+        guard !bringToFrontIfBusy() else { return }
+        purpose = .sessionRepair(repair)
+        target = nil
+        email = repair.email
+        phase = .queued
+        showWindow()
+        start()
+    }
+
+    /// Un login tourne déjà : sa fenêtre revient devant, rien d'autre ne part.
+    private func bringToFrontIfBusy() -> Bool {
+        guard isBusy else { return false }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+
+    private func showWindow() {
         if window == nil {
             let host = NSHostingView(rootView: LoginView(controller: self))
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 240),
@@ -82,8 +142,6 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         window?.title = title
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        // E-mail déjà connu : la connexion part tout de suite.
-        if let known = target?.email, EmailIdentity.isPlausible(known) { start() }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -98,6 +156,21 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
 
     func start() {
         guard let model else { return }
+        resetBrowserState()
+        if let repair = repairTarget {
+            phase = .queued
+            output = OutputBuffer()
+            let me = UUID()
+            attempt = me
+            waiter = Task { [weak self] in
+                guard let self else { return }
+                await model.serializer.acquire()
+                defer { model.serializer.release() }
+                guard self.owns(me) else { return }
+                await self.runRepair(repair, attempt: me)
+            }
+            return
+        }
         let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard EmailIdentity.isPlausible(trimmed) else {
             phase = .failed("Saisissez l'e-mail du compte Claude (ex. user@example.com).")
@@ -146,6 +219,7 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func retry() {
+        if repairTarget != nil { start(); return }
         if target == nil || target?.email == nil { phase = .naming } else { start() }
     }
 
@@ -156,12 +230,99 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         waiter?.cancel()
         waiter = nil
         terminateProcess()
-        phase = target == nil ? .naming : .failed("Connexion annulée.")
+        if let repair = repairTarget {
+            phase = .failed("Réparation annulée : QuotaBar n'a rien modifié dans l'emplacement « \(repair.slug) ».")
+        } else {
+            phase = target == nil ? .naming : .failed("Connexion annulée.")
+        }
+    }
+
+    // MARK: - Lien d'autorisation
+
+    private func resetBrowserState() {
+        authorizeURL = nil
+        browserNotice = nil
+        outputHint = nil
+        manualFlow = false
+        manualCode = ""
+        removeCaptureFile()
+    }
+
+    /// Lien d'autorisation à ouvrir dans une fenêtre privée : celui du flux automatique rangé
+    /// par le script navigateur, sinon (`manual`) le lien affiché par `claude`.
+    private func authorizeURLFound(_ url: URL, manual: Bool, attempt me: UUID) {
+        guard attempt == me, authorizeURL == nil, isBusy else { return }
+        authorizeURL = url
+        manualFlow = manual
+        outputHint = nil
+        openAuthorizeURL()
+    }
+
+    /// Lien affiché par `claude` : repli si le script navigateur n'a rien rangé 3 s plus tard.
+    private func printedURLFound(_ url: URL, attempt me: UUID) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.captureGrace) { [weak self] in
+            self?.authorizeURLFound(url, manual: true, attempt: me)
+        }
+    }
+
+    static let captureGrace: TimeInterval = 3
+
+    /// Surveille le fichier du script navigateur jusqu'au lien, l'annulation ou le délai.
+    private func watchCaptureFile(_ file: String, attempt me: UUID) {
+        Task { [weak self] in
+            let deadline = Date().addingTimeInterval(Self.maxWait)
+            while Date() < deadline {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self, self.owns(me), self.authorizeURL == nil else { return }
+                guard let data = FileManager.default.contents(atPath: file) else { continue }
+                if let url = LoginBrowser.capturedURL(String(decoding: data, as: UTF8.self)) {
+                    self.removeCaptureFile()
+                    self.authorizeURLFound(url, manual: false, attempt: me)
+                    return
+                }
+            }
+        }
+    }
+
+    private func removeCaptureFile() {
+        if let captureFile { try? FileManager.default.removeItem(atPath: captureFile) }
+        captureFile = nil
+    }
+
+    /// Code du flux manuel, transmis à `claude` sur son entrée standard. Jamais journalisé.
+    func sendManualCode() {
+        let code = manualCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty, let input = process?.standardInput as? Pipe else { return }
+        input.fileHandleForWriting.write(Data((code + "\n").utf8))
+        manualCode = ""
+    }
+
+    /// « Ouvrir à nouveau » : même fenêtre privée.
+    func openAuthorizeURL() {
+        guard let url = authorizeURL else { return }
+        let opened = PrivateWindowOpener.open(url)
+        browserNotice = PrivateBrowser.notice(opened, email: email.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    func copyAuthorizeURL() {
+        guard let url = authorizeURL else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.absoluteString, forType: .string)
     }
 
     /// Vrai tant que la tentative `id` est celle en cours et n'a pas été annulée.
     private func owns(_ id: UUID) -> Bool {
         attempt == id && !Task.isCancelled
+    }
+
+    /// Ce qui distingue un login privé d'une réparation : dossier, environnement, lecture de
+    /// l'entrée trousseau.
+    private struct LoginSpec {
+        let dir: String
+        let email: String
+        let environment: (_ path: String) -> [String: String]
+        let read: () async -> Result<OAuthCredentials, AccountError>
+        let modified: () async -> Date?
     }
 
     private func run(account: AccountConfig, isNew: Bool, attempt me: UUID) async {
@@ -178,9 +339,54 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
             fail("Création de l'emplacement privé impossible : \(error.localizedDescription)")
             return
         }
+        let keychain = model.keychain
+        let spec = LoginSpec(
+            dir: slotDir, email: email,
+            environment: { PrivateSlot.environment(base: ProcessInfo.processInfo.environment, dir: slotDir, path: $0) },
+            read: { await keychain.readPrivate(slotDir: slotDir) },
+            modified: { await keychain.privateModificationDate(slotDir: slotDir) })
+        await drive(spec, attempt: me) { [weak self] outcome, _ in
+            guard let self else { return true }
+            return await self.verify(account: account, email: email, slotDir: slotDir, isNew: isNew, outcome: outcome, attempt: me)
+        }
+    }
+
+    /// Réparation d'un emplacement de session : même commande, `CLAUDE_SECURESTORAGE_CONFIG_DIR`
+    /// seul. Le dossier est créé s'il manque (vide : c'est `claude` qui y range le login).
+    private func runRepair(_ repair: SessionRepairTarget, attempt me: UUID) async {
+        guard let model else { return }
+        guard SessionSlot.isSessionSlot(repair.dir, usageRoot: model.usageRoot) else {
+            fail("Emplacement de session invalide : \(repair.dir).")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(atPath: repair.dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            fail("Création de l'emplacement « \(repair.slug) » impossible : \(error.localizedDescription)")
+            return
+        }
+        let keychain = model.keychain
+        let service = SessionSlot.service(forDir: repair.dir)
+        let spec = LoginSpec(
+            dir: repair.dir, email: repair.email,
+            environment: { SessionSlot.environment(base: ProcessInfo.processInfo.environment, dir: repair.dir, path: $0) },
+            read: { await keychain.readService(service, allowUI: false) },
+            modified: { await keychain.modificationDate(service: service) })
+        await drive(spec, attempt: me) { [weak self] outcome, exited in
+            guard let self else { return true }
+            return await self.verifyRepair(repair, read: spec.read, outcome: outcome, loginExited: exited, attempt: me)
+        }
+    }
+
+    /// Lance `claude auth login`, ouvre le lien en fenêtre privée, puis surveille l'entrée
+    /// trousseau jusqu'au verdict de `verify` (vrai quand le flux est terminé), l'arrêt du
+    /// processus, l'annulation ou le délai.
+    private func drive(_ spec: LoginSpec, attempt me: UUID,
+                       verify: @escaping (_ outcome: LoginOutcome, _ loginExited: Bool) async -> Bool) async {
         phase = .starting
-        let lastSeen = await model.keychain.privateModificationDate(slotDir: slotDir)
-        let baseline = Self.read(await model.keychain.readPrivate(slotDir: slotDir))
+        let lastSeen = await spec.modified()
+        let baseline = Self.read(await spec.read())
         let startFacts: LoginBaseline
         switch baseline {
         case .facts(let facts): startFacts = .known(facts)
@@ -200,20 +406,26 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         }
         guard owns(me) else { return }
 
+        let capture = BrowserCaptureFiles.prepare(appSupport: model?.appSupport)
+        captureFile = capture?.file
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shell.claudePath)
-        process.arguments = PrivateSlot.loginArguments(email: email)
-        process.environment = PrivateSlot.environment(base: ProcessInfo.processInfo.environment, dir: slotDir, path: shell.path)
-        process.currentDirectoryURL = URL(fileURLWithPath: slotDir)
+        process.arguments = PrivateSlot.loginArguments(email: spec.email)
+        process.environment = LoginBrowser.environment(spec.environment(shell.path), helper: capture?.helper, file: capture?.file)
+        process.currentDirectoryURL = URL(fileURLWithPath: spec.dir)
         // Entrée gardée ouverte : `claude` ne doit pas lire une fin de fichier et s'arrêter.
         process.standardInput = Pipe()
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
         let buffer = output
-        pipe.fileHandleForReading.readabilityHandler = { handle in
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if !data.isEmpty { buffer.append(data) }
+            guard !data.isEmpty else { return }
+            buffer.append(data)
+            if let url = buffer.takeAuthorizeURL() {
+                Task { @MainActor [weak self] in self?.printedURLFound(url, attempt: me) }
+            }
         }
         do {
             try process.run()
@@ -222,6 +434,7 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
             return
         }
         self.process = process
+        if let file = capture?.file { watchCaptureFile(file, attempt: me) }
         let started = Date()
         phase = .waiting(since: started)
 
@@ -229,16 +442,21 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         while owns(me) {
             try? await Task.sleep(nanoseconds: UInt64(Self.pollInterval * 1_000_000_000))
             guard owns(me) else { return }
-            var outcome = await changed(slotDir: slotDir, watch: &watch)
+            var outcome = await changed(spec, watch: &watch)
             if outcome == .pending, !process.isRunning {
                 // Dernière chance : l'entrée a pu être écrite juste avant la sortie.
-                outcome = await changed(slotDir: slotDir, watch: &watch)
+                outcome = await changed(spec, watch: &watch)
             }
             guard owns(me) else { return }
             if outcome != .pending {
-                let finished = await verify(account: account, email: email, slotDir: slotDir, isNew: isNew,
-                                            outcome: outcome, attempt: me)
-                if finished || !process.isRunning { return }
+                let exited = !process.isRunning
+                if await verify(outcome, exited) { return }
+                guard owns(me) else { return }
+                if exited {
+                    let detail = buffer.tail(lines: 3)
+                    fail("claude auth login s'est terminé sans login vérifiable." + (detail.isEmpty ? "" : "\n\(detail)"))
+                    return
+                }
                 continue
             }
             if !process.isRunning {
@@ -247,21 +465,71 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
                      + (detail.isEmpty ? "" : "\n\(detail)"))
                 return
             }
+            if authorizeURL == nil, Date().timeIntervalSince(started) > Self.urlGrace {
+                // Lien non reconnu (sortie changée) : la fin de la sortie est montrée telle quelle.
+                let hint = buffer.tail(lines: 4)
+                outputHint = hint.isEmpty ? nil : hint
+            }
             if Date().timeIntervalSince(started) > Self.maxWait {
                 terminateProcess()
-                fail("Aucune connexion après 5 min : délai dépassé.")
+                fail("Aucune connexion après 5 min : délai dépassé."
+                     + (repairTarget != nil ? " QuotaBar n'a rien modifié dans l'emplacement." : ""))
                 return
             }
         }
     }
 
-    /// Verdict d'un changement de l'emplacement privé (trousseau ou fichier de repli).
-    private func changed(slotDir: String, watch: inout LoginWatch) async -> LoginOutcome {
-        guard let model else { return .pending }
-        let modified = await model.keychain.privateModificationDate(slotDir: slotDir)
+    /// Délai après lequel, sans lien reconnu, la sortie de `claude` est montrée.
+    static let urlGrace: TimeInterval = 10
+
+    /// Verdict d'un changement de l'entrée surveillée.
+    private func changed(_ spec: LoginSpec, watch: inout LoginWatch) async -> LoginOutcome {
+        let modified = await spec.modified()
         guard watch.isNew(modified) else { return .pending }
-        let read = Self.read(await model.keychain.readPrivate(slotDir: slotDir))
+        let read = Self.read(await spec.read())
         return watch.record(modifiedAt: modified, read: read)
+    }
+
+    /// Profil de l'emplacement de session après le login : bon compte, autre compte (laissé tel
+    /// quel, la décision revient à l'utilisateur), ou renouvellement d'une session ouverte (le
+    /// login continue). Renvoie vrai quand le flux est terminé.
+    private func verifyRepair(_ repair: SessionRepairTarget, read: () async -> Result<OAuthCredentials, AccountError>,
+                              outcome: LoginOutcome, loginExited: Bool, attempt me: UUID) async -> Bool {
+        guard let model else { return true }
+        let previous = phase
+        phase = .verifying
+        let result = await read()
+        guard owns(me) else { return true }
+        guard case .success(let credentials) = result else {
+            phase = previous
+            return false
+        }
+        let fetched = await ProfileClient().fetch(token: credentials.accessToken)
+        guard owns(me) else { return true }
+        switch fetched {
+        case .failure(let error):
+            stopLoginProcess()
+            model.sessionSlotChanged(slug: repair.slug)
+            fail("Login écrit dans l'emplacement, mais vérification du profil impossible : \(AccountError(error).message). "
+                 + "L'avertissement se mettra à jour au prochain contrôle.")
+            return true
+        case .success(let profile):
+            switch SessionRepair.decide(expected: repair.email, profile: profile, outcome: outcome, loginExited: loginExited) {
+            case .keepWaiting:
+                phase = previous
+                return false
+            case .wrongAccount(let actual):
+                stopLoginProcess()
+                model.sessionSlotChanged(slug: repair.slug)
+                fail(SessionRepair.wrongAccountMessage(expected: repair.email, actual: actual))
+                return true
+            case .repaired(let profile):
+                stopLoginProcess()
+                model.sessionSlotRepaired(slug: repair.slug, profile: profile)
+                phase = .succeeded(SessionRepair.successMessage(email: profile.email, slug: repair.slug))
+                return true
+            }
+        }
     }
 
     /// Profil de l'emplacement privé : l'e-mail doit être celui du compte. Seul un vrai login
@@ -348,6 +616,7 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         }
         (self.process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         self.process = nil
+        removeCaptureFile()
     }
 
     private static func read(_ result: Result<OAuthCredentials, AccountError>) -> CredentialRead {
@@ -368,6 +637,7 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
         if let process, process.isRunning { process.terminate() }
         (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         process = nil
+        removeCaptureFile()
     }
 }
 
@@ -384,11 +654,76 @@ final class OutputBuffer: @unchecked Sendable {
         if data.count > 8192 { data = data.suffix(8192) }
     }
 
+    /// Dernières lignes, séquences d'échappement retirées.
     func tail(lines: Int) -> String {
         lock.lock()
         defer { lock.unlock() }
-        let text = String(decoding: data, as: UTF8.self)
+        let text = LoginURL.stripEscapes(String(decoding: data, as: UTF8.self))
         return text.split(whereSeparator: \.isNewline).suffix(lines).joined(separator: "\n")
+    }
+
+    private var urlTaken = false
+
+    /// Lien d'autorisation de la sortie, rendu une seule fois.
+    func takeAuthorizeURL() -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !urlTaken, let url = LoginURL.authorizeURL(in: String(decoding: data, as: UTF8.self)) else { return nil }
+        urlTaken = true
+        return url
+    }
+}
+
+/// Script navigateur de `claude` (`LoginBrowser.captureScript`) et fichier privé du lien.
+enum BrowserCaptureFiles {
+    /// Script dans `<appSupport>/QuotaBar/bin` (réécrit s'il diffère), fichier unique dans le
+    /// dossier temporaire de l'utilisateur. nil en cas d'échec : `claude` reçoit alors le
+    /// navigateur muet et le lien affiché sert de repli.
+    static func prepare(appSupport: String?) -> (helper: String, file: String)? {
+        guard let appSupport else { return nil }
+        let fm = FileManager.default
+        let bin = ((appSupport as NSString).appendingPathComponent("QuotaBar") as NSString).appendingPathComponent("bin")
+        let helper = (bin as NSString).appendingPathComponent("authorize-browser.sh")
+        do {
+            try fm.createDirectory(atPath: bin, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let current = fm.contents(atPath: helper).map { String(decoding: $0, as: UTF8.self) }
+            if current != LoginBrowser.captureScript {
+                try Data(LoginBrowser.captureScript.utf8).write(to: URL(fileURLWithPath: helper), options: .atomic)
+            }
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper)
+        } catch {
+            return nil
+        }
+        let file = (NSTemporaryDirectory() as NSString).appendingPathComponent("quotabar-authorize-\(UUID().uuidString).txt")
+        return (helper, file)
+    }
+}
+
+/// Ouvre le lien d'autorisation dans une fenêtre privée (`PrivateBrowser`), sinon dans le
+/// navigateur par défaut.
+enum PrivateWindowOpener {
+    @MainActor
+    static func open(_ url: URL) -> BrowserLaunch {
+        let workspace = NSWorkspace.shared
+        let installed = Set(PrivateBrowser.candidates.map(\.bundleID).filter {
+            workspace.urlForApplication(withBundleIdentifier: $0) != nil
+        })
+        let preferred = URL(string: "https://example.com")
+            .flatMap { workspace.urlForApplication(toOpen: $0) }
+            .flatMap { Bundle(url: $0)?.bundleIdentifier }
+        let launch = PrivateBrowser.launch(url: url, installed: installed, preferred: preferred)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: launch.executable)
+        process.arguments = launch.arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            return launch
+        } catch {
+            workspace.open(url)
+            return BrowserLaunch(executable: launch.executable, arguments: [url.absoluteString], browserName: nil, isPrivate: false)
+        }
     }
 }
 
@@ -463,10 +798,11 @@ struct LoginView: View {
                 Text(controller.target == nil
                      ? "Avec un compte de service 1Password configuré, un jeton d'un an rangé pour cet e-mail est "
                        + "importé s'il existe. Sinon, "
-                       + "QuotaBar crée sa propre connexion Claude : le navigateur s'ouvre sur cet e-mail, autorisez, "
-                       + "et l'identité est vérifiée."
+                       + "QuotaBar crée sa propre connexion Claude : une fenêtre privée du navigateur s'ouvre, "
+                       + "connectez-vous avec cet e-mail, autorisez, et l'identité est vérifiée."
                      : "QuotaBar a sa propre connexion Claude pour ce compte, séparée de vos sessions de travail. "
-                       + "Le navigateur s'ouvre sur cet e-mail : autorisez, et l'identité est vérifiée.")
+                       + "Une fenêtre privée du navigateur s'ouvre : connectez-vous avec cet e-mail, autorisez, "
+                       + "et l'identité est vérifiée.")
                     .font(.system(size: 12)).foregroundStyle(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 TextField("E-mail du compte Claude (ex. user@example.com)", text: $controller.email)
@@ -480,6 +816,12 @@ struct LoginView: View {
                         .disabled(!EmailIdentity.isPlausible(controller.email))
                 }
             case .searchingVault, .queued, .starting, .waiting, .verifying:
+                if let repair = controller.repairTarget {
+                    Text("claude connecte \(repair.email) dans l'emplacement de session « \(repair.slug) », celui qu'utilise "
+                         + "super-claude. QuotaBar n'y écrit rien lui-même et vérifie le compte à la fin.")
+                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text(progressText).font(.system(size: 13))
@@ -491,7 +833,35 @@ struct LoginView: View {
                             .font(.system(size: 11)).foregroundStyle(Palette.muted)
                     }
                 }
+                if let notice = controller.browserNotice {
+                    Text(notice)
+                        .font(.system(size: 12)).foregroundStyle(Palette.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if controller.manualFlow {
+                    Text("Si la page affiche un code, collez-le ici :")
+                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                    HStack {
+                        SecureField("Code d'autorisation", text: $controller.manualCode)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { controller.sendManualCode() }
+                        Button("Envoyer") { controller.sendManualCode() }
+                            .disabled(controller.manualCode.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+                if let hint = controller.outputHint {
+                    Text("Lien non reconnu dans la sortie de claude :\n\(hint)")
+                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
                 HStack {
+                    if controller.authorizeURL != nil {
+                        Button("Ouvrir à nouveau") { controller.openAuthorizeURL() }
+                            .help("Rouvre le lien d'autorisation dans une fenêtre privée.")
+                        Button("Copier le lien") { controller.copyAuthorizeURL() }
+                            .help("À coller dans une fenêtre privée si le navigateur n'en a pas ouvert.")
+                    }
                     Spacer()
                     Button("Annuler") { controller.cancel() }
                         .keyboardShortcut(.cancelAction)

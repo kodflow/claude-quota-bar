@@ -42,7 +42,8 @@ public enum PrivateSlot {
 
     /// Environnement de `claude` dans l'emplacement privé : les deux variables visent le dossier,
     /// sans aucune variable `ANTHROPIC_*` ni `CLAUDE_CODE_OAUTH_TOKEN` (un jeton hérité ferait
-    /// parler `claude` au nom d'un autre compte), et sans mise à jour automatique.
+    /// parler `claude` au nom d'un autre compte), sans mise à jour automatique, et avec un
+    /// navigateur qui n'ouvre rien : l'app ouvre le lien dans une fenêtre privée.
     public static func environment(base: [String: String], dir: String, path: String?) -> [String: String] {
         var environment = base.filter { key, _ in
             !key.hasPrefix("ANTHROPIC_") && key != "CLAUDE_CODE_OAUTH_TOKEN"
@@ -50,6 +51,7 @@ public enum PrivateSlot {
         environment["CLAUDE_CONFIG_DIR"] = dir
         environment["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = dir
         environment["DISABLE_AUTOUPDATER"] = "1"
+        environment["BROWSER"] = SessionSlot.noOpBrowser
         if let path { environment["PATH"] = path }
         return environment
     }
@@ -63,8 +65,8 @@ public enum PrivateSlot {
             .sorted()
     }
 
-    /// `claude auth login --claudeai --email <e-mail>` : le navigateur, déjà connecté, n'a plus
-    /// qu'à autoriser.
+    /// `claude auth login --claudeai --email <e-mail>` : le lien s'ouvre dans une fenêtre privée,
+    /// où l'on se connecte avec cet e-mail avant d'autoriser.
     public static func loginArguments(email: String) -> [String] {
         ["auth", "login", "--claudeai", "--email", email]
     }
