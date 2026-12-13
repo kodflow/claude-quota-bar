@@ -7,11 +7,6 @@ import SwiftUI
 struct SettingsSection: View {
     @ObservedObject var model: AccountsModel
     @ObservedObject var loginItem: LoginItemController
-    @State private var tokenAccount: UUID?
-    /// Jeton collé : jamais affiché, effacé dès qu'il est rangé.
-    @State private var pastedToken = ""
-    /// Jeton de compte de service collé : jamais affiché, effacé dès l'envoi.
-    @State private var pastedServiceToken = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -59,9 +54,7 @@ struct SettingsSection: View {
                 }
             }
 
-            yearTokenField
-
-            serviceAccountField
+            onePasswordSection
         }
         .font(.system(size: 12))
         .toggleStyle(.switch)
@@ -72,115 +65,33 @@ struct SettingsSection: View {
         .onAppear { loginItem.refresh() }
     }
 
-    /// « Jeton de compte de service 1Password » : collé, TESTÉ avant d'être rangé (rotation). Jamais
-    /// affiché ; compte-rendu sans secret, avec « Ajouter ce compte » pour un e-mail non suivi.
+    /// Section 1Password, seule source des jetons d'un an, lus par `op` (intégration de l'app 1Password,
+    /// Touch ID) et gardés en mémoire. Relecture complète sur geste, et « Ajouter ce compte » pour
+    /// un e-mail trouvé dans 1Password sans être suivi (jamais d'ajout silencieux).
     @ViewBuilder
-    private var serviceAccountField: some View {
+    private var onePasswordSection: some View {
         if !model.isDemo {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Jeton de compte de service 1Password")
-                Text(model.hasServiceAccount ? "Compte de service configuré : import 1Password actif."
-                                             : "Aucun jeton de compte de service : import 1Password désactivé.")
+                Text("1Password")
+                Text("Jetons d'un an lus par op (intégration de l'app 1Password), gardés en mémoire seulement. "
+                     + "Élément au tag quotabar ou API Credential : champ email = e-mail du compte, jeton dans credential.")
                     .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                HStack(spacing: 6) {
-                    SecureField("ops_…", text: $pastedServiceToken)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Coller") {
-                        if let value = EditMenu.pasteboardToken() { pastedServiceToken = value }
-                    }
-                    Button("Tester et ranger") {
-                        model.installServiceAccount(pastedServiceToken)
-                        pastedServiceToken = ""
-                    }
-                    .disabled(model.onePasswordBusy || ServiceAccountToken(pastedServiceToken) == nil)
-                }
-                if let message = model.serviceAccountMessage {
-                    Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let report = model.serviceAccountReport {
-                    serviceAccountReportView(report)
-                }
-                if let message = model.onePasswordMessage {
-                    Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func serviceAccountReportView(_ report: ServiceAccountReport) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("Coffres visibles : \(report.vaults.isEmpty ? "aucun" : report.vaults.joined(separator: ", "))")
-            Text("Jetons d'un an trouvés : \(report.tokenCount)")
-            if !report.matched.isEmpty {
-                Text("Comptes associés : \(report.matched.joined(separator: ", "))")
-            }
-            if !report.withoutToken.isEmpty {
-                Text("Comptes sans jeton : \(report.withoutToken.joined(separator: ", "))")
-            }
-            ForEach(report.untracked, id: \.self) { email in
-                HStack(spacing: 6) {
-                    Text("Non suivi : \(email)").lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    Button("Ajouter ce compte") { model.addDiscoveredAccount(email) }
-                        .buttonStyle(.borderless).foregroundStyle(Palette.accent)
-                }
-            }
-        }
-        .font(.system(size: 11))
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    /// « Coller un jeton d'un an » : filet quand la connexion privée ne donne rien. Le jeton est
-    /// rangé dans l'élément de trousseau de l'app (compte = e-mail), jamais affiché. Le compte doit
-    /// être choisi explicitement parmi ceux qui existent encore : un compte retiré entre-temps
-    /// invalide le choix au lieu de router le jeton ailleurs.
-    @ViewBuilder
-    private var yearTokenField: some View {
-        let accounts = model.accounts.filter { $0.email != nil }
-        let selected = tokenAccount.flatMap { id in accounts.first { $0.id == id }?.id }
-        if !model.isDemo {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Coller un jeton d'un an")
-                if accounts.isEmpty {
-                    Text("Aucun compte avec un e-mail.").font(.system(size: 11)).foregroundStyle(Palette.muted)
-                } else {
-                    Picker("Compte", selection: Binding(get: { selected }, set: { tokenAccount = $0 })) {
-                        Text("Choisir un compte").tag(UUID?.none)
-                        ForEach(accounts) { account in
-                            Text(account.label).tag(Optional(account.id))
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    HStack(spacing: 6) {
-                        SecureField("claude setup-token", text: $pastedToken)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Coller") {
-                            if let value = EditMenu.pasteboardToken() { pastedToken = value }
-                        }
-                        Button("Ranger") {
-                            guard let id = selected else { return }
-                            model.storeYearToken(pastedToken, for: id)
-                            pastedToken = ""
-                        }
-                        .disabled(selected == nil || YearToken.sanitize(pastedToken) == nil)
-                    }
-                    Text("Filet : 5 h et semaine seulement, sans détail par modèle.")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                    Button(selected == nil ? "Importer depuis 1Password (tous les comptes)" : "Importer depuis 1Password") {
-                        model.importFromOnePassword(selected.map { [$0] } ?? accounts.map(\.id))
-                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Recharger depuis 1Password (tous les comptes)") { model.reloadAllFromOnePassword() }
                     .buttonStyle(GlassButtonStyle(fill: Palette.accent.opacity(0.18)))
                     .font(.system(size: 12, weight: .medium))
-                    .disabled(model.onePasswordBusy || !model.hasServiceAccount)
-                    .help("Élément API Credential, tag « quotabar », champ email = e-mail du compte, jeton dans credential.")
-                }
-                if let message = model.yearTokenMessage {
-                    Text(message).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    .disabled(model.onePasswordBusy)
+                if let failure = model.vault.failure {
+                    Text(failure.message).font(.system(size: 11)).foregroundStyle(Palette.orange)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(model.untrackedOnePasswordEmails, id: \.self) { email in
+                    HStack(spacing: 6) {
+                        Text("Non suivi : \(email)").font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Button("Ajouter ce compte") { model.addAccount(email: email) }
+                            .buttonStyle(.borderless).font(.system(size: 11)).foregroundStyle(Palette.accent)
+                    }
                 }
             }
         }

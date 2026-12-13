@@ -3,19 +3,10 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Filet d'un an : un jeton `claude setup-token` n'a que le scope `user:inference`. L'usage et le
-/// profil lui sont refusés (403), mais un `POST /v1/messages` minimal renvoie les en-têtes
-/// `anthropic-ratelimit-unified-*` : session 5 h et semaine, sans détail par modèle ni identité.
-public enum YearToken {
-    /// Élément de trousseau propre à l'app ; le compte de l'élément est l'e-mail du compte suivi.
-    public static let keychainService = "io.github.kodflow.claude-quota-bar.token"
-
-    /// Nettoie un jeton collé : espaces et sauts de ligne retirés ; nil s'il reste vide.
-    public static func sanitize(_ pasted: String) -> String? {
-        let cleaned = String(pasted.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
-        return cleaned.isEmpty ? nil : cleaned
-    }
-}
+/// Lecture des quotas avec le jeton d'un an : un jeton `claude setup-token` n'a que le scope
+/// `user:inference`. L'usage et le profil lui sont refusés (403), mais un `POST /v1/messages`
+/// minimal renvoie les en-têtes `anthropic-ratelimit-unified-*` : session 5 h et semaine, sans
+/// détail par modèle ni identité.
 
 /// Décodage des en-têtes `anthropic-ratelimit-unified-{5h,7d}-{utilization,reset}`.
 ///
@@ -118,7 +109,7 @@ public struct InferenceProbeClient: Sendable {
     }
 }
 
-/// Cadence du filet : une requête au plus toutes les 15 min par compte.
+/// Cadence des lectures : une requête au plus toutes les 15 min par compte.
 public struct FallbackThrottle: Sendable, Equatable {
     public static let minimumInterval: TimeInterval = 15 * 60
 
@@ -135,7 +126,7 @@ public struct FallbackThrottle: Sendable, Equatable {
         lastProbeAt[id] = now
     }
 
-    /// Nouveau jeton rangé pour ce compte : il peut être essayé tout de suite. Les autres comptes
+    /// Nouveau jeton relu pour ce compte : il peut être essayé tout de suite. Les autres comptes
     /// gardent leur cadence.
     public mutating func reset(_ id: UUID) {
         lastProbeAt[id] = nil

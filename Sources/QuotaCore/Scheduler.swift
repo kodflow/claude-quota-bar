@@ -1,6 +1,6 @@
 import Foundation
 
-/// Backoff exponentiel maison pour les 429 de l'endpoint d'usage, dont le `Retry-After` est
+/// Backoff exponentiel maison pour les 429, dont le `Retry-After` est
 /// souvent absent ou à 0 : `base × 2^(n-1)`, plafonné, et jamais sous un `Retry-After` exploitable.
 public struct Backoff: Sendable, Equatable {
     public var base: TimeInterval
@@ -46,24 +46,9 @@ public struct PollPlan: Sendable, Equatable {
     }
 }
 
-/// Erreur affichable d'un compte : lecture du trousseau ou appel d'usage.
+/// Erreur affichable d'une lecture de quota.
 public enum AccountError: Error, Equatable, Sendable {
-    /// `/usr/bin/security` a échoué et la lecture silencieuse de repli demande une autorisation :
-    /// l'app attend un geste explicite (« Autoriser l'accès »).
-    case keychainInteractionRequired
-    /// L'utilisateur a refusé l'accès (ou l'ACL l'interdit).
-    case keychainDenied
-    /// Aucune entrée trousseau ni `.credentials.json` pour ce dossier.
-    case credentialsNotFound
-    case credentialsInvalid(String)
-    /// `expiresAt` dépassé, refresh token présent : le renouvellement délégué est en backoff et
-    /// sera retenté seul. Pas de « Reconnecter » ici.
-    case tokenExpired
-    /// Le renouvellement délégué a échoué de façon définitive (`expiresAt` n'avance plus après
-    /// les essais, ou 401 juste après un renouvellement réussi) : seule une reconnexion aide.
-    case refreshFailed
-    /// `refreshToken` vide : login mort, `/login` nécessaire.
-    case loginRequired
+    /// Jeton d'un an refusé : une relecture 1Password du compte est lancée (une fois).
     case unauthorized
     case forbidden
     case rateLimited(retryAfter: TimeInterval?)
@@ -85,20 +70,26 @@ public enum AccountError: Error, Equatable, Sendable {
     /// Message court en français pour la carte du compte.
     public var message: String {
         switch self {
-        case .keychainInteractionRequired: return "Trousseau illisible sans invite"
-        case .keychainDenied: return "Accès au trousseau refusé"
-        case .credentialsNotFound: return "Aucun identifiant pour ce dossier"
-        case .credentialsInvalid(let detail): return "Identifiants : \(detail)"
-        case .tokenExpired: return "Jeton expiré : nouvel essai de renouvellement sous peu"
-        case .refreshFailed: return "Renouvellement impossible : reconnecter ce compte"
-        case .loginRequired: return "Login mort : reconnecter ce compte"
-        case .unauthorized: return "Jeton refusé (401) : renouvellement en attente"
-        case .forbidden: return "Jeton sans scope user:profile (403)"
+        case .unauthorized: return "Jeton 1Password refusé (401) : remplacez-le dans 1Password puis rechargez"
+        case .forbidden: return "Jeton refusé (403)"
         case .rateLimited: return "Limité par l'API (429), nouvel essai plus tard"
         case .http(let status): return "Erreur HTTP \(status)"
         case .decoding: return "Réponse illisible"
         case .network(let detail): return "Réseau : \(detail)"
         }
+    }
+}
+
+/// Origine d'un instantané. Seule source restante : le jeton d'un an lu dans 1Password
+/// (en-têtes du `POST /v1/messages` minimal, 5 h et semaine).
+public enum SnapshotSource: String, Sendable, Codable, Equatable {
+    case yearToken
+}
+
+public enum SnapshotBinding {
+    /// Vrai si l'instantané a été produit pour l'e-mail du compte.
+    public static func isBound(snapshotEmail: String?, accountEmail: String?) -> Bool {
+        EmailIdentity.same(snapshotEmail, accountEmail)
     }
 }
 
@@ -110,24 +101,12 @@ public struct AccountPollState: Sendable, Equatable {
     public var lastAttemptAt: Date?
     public var consecutiveRateLimits: Int
     public var nextAttemptAt: Date?
+    /// Forfait affiché en badge (connu en démo seulement : le jeton d'un an ne le donne pas).
     public var subscriptionType: String?
     public var rateLimitTier: String?
-    /// Faits non secrets de la dernière entrée lue, pour planifier le renouvellement.
-    public var tokenExpiresAt: Date?
-    public var tokenHasRefresh: Bool = false
-    /// Faux quand la dernière lecture du trousseau a échoué : les faits ci-dessus sont en cache.
-    public var credentialsReadable: Bool = false
-    public var refresh = RefreshState()
-    /// État de la connexion privée (bouton « Connecter » / « Reconnecter »).
-    public var connection: ConnectionState = .needsConnect
-    /// E-mail vérifié de l'identité qui a produit `lastGood` (nil : instantané non lié).
+    /// E-mail pour lequel `lastGood` a été lu (nil : instantané non lié).
     public var snapshotEmail: String?
-    /// Origine de `lastGood` : emplacement privé (usage complet) ou jeton d'un an (5 h + semaine).
     public var snapshotSource: SnapshotSource?
-    /// Dernier e-mail vérifié par le profil de l'emplacement privé.
-    public var verifiedEmail: String?
-    /// Fin de la connexion privée (`refreshTokenExpiresAt` de l'emplacement).
-    public var loginExpiresAt: Date?
 
     public init() {
         consecutiveRateLimits = 0
@@ -144,7 +123,7 @@ public struct AccountPollState: Sendable, Equatable {
         snapshotSource = nil
     }
 
-    /// Succès lié à l'identité qui l'a produit.
+    /// Succès lié à l'e-mail du compte dont le jeton a servi.
     public mutating func recordSuccess(_ snapshot: UsageSnapshot, at now: Date, boundTo email: String, source: SnapshotSource) {
         recordSuccess(snapshot, at: now)
         snapshotEmail = email
@@ -157,7 +136,7 @@ public struct AccountPollState: Sendable, Equatable {
         return lastGood
     }
 
-    /// Oublie l'instantané (identité changée ou refusée).
+    /// Oublie l'instantané (e-mail changé, jeton disparu).
     public mutating func dropSnapshot() {
         lastGood = nil
         lastGoodAt = nil

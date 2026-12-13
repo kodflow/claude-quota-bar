@@ -1,20 +1,18 @@
 import Foundation
 
-/// Import du jeton d'un an depuis 1Password (CLI `op`), par un COMPTE DE SERVICE.
+/// Jetons d'un an lus dans 1Password par la CLI `op`, SEULE source de secrets de l'app.
 ///
-/// `op` reçoit le jeton du compte de service (`ops_…`) dans `OP_SERVICE_ACCOUNT_TOKEN`, dans son
-/// environnement seulement (jamais en argument, jamais journalisé), sans intégration de l'app
-/// 1Password : ni biométrie ni expiration d'autorisation. Aucun chemin en dur : l'app découvre les
-/// coffres visibles (`op vault list`), liste les éléments de chacun (`op item list --vault <id>`),
-/// garde ceux qui portent le tag `quotabar` ou sont de catégorie API Credential, lit leur e-mail
-/// (`op item get --format json`, champ repéré par son id : libellé `email`, puis `username`, puis type
-/// e-mail ; la valeur du jeton n'est jamais extraite de cette sortie) et construit elle-même
-/// `op://<coffre>/<élément>/credential` pour `op read`. Un élément sans tag n'est retenu que si son
-/// `credential` est un jeton `sk-ant-oat…`.
+/// `op` s'authentifie par l'intégration de l'app 1Password (déverrouillage par Touch ID) : aucun
+/// compte de service, aucun jeton dans l'environnement. Les appels sont regroupés pour qu'une
+/// seule autorisation suffise :
+/// - lecture complète : `op item list --format json` (tous les coffres), puis UN `op item get -
+///   --reveal --format json` qui reçoit sur son entrée standard la liste des éléments retenus ;
+/// - relecture d'un compte : `op item get` de son seul élément déjà connu, sans liste.
 ///
-/// Les comptes de service ont des quotas de requêtes : l'app n'appelle `op` qu'à l'ajout d'un compte,
-/// au lancement, sur geste explicite, après un 401 du jeton d'un an et au plus toutes les 6 h, jamais
-/// dans la boucle de lecture. Les sorties d'`op` ne sont lues qu'en mémoire.
+/// Un élément est retenu s'il porte le tag `quotabar` ou s'il est de catégorie API Credential.
+/// Son e-mail est lu par l'id du champ (libellé `email`, puis id `username`, puis type e-mail),
+/// son jeton dans le champ `credential`. Les sorties d'`op` ne sont lues qu'en mémoire, jamais
+/// écrites ni journalisées ; l'erreur standard ne sert qu'à classer un échec.
 public enum OnePassword {
     public static let tag = "quotabar"
     public static let emailField = "email"
@@ -23,19 +21,12 @@ public enum OnePassword {
     public static let emailFieldType = "email"
     public static let credentialField = "credential"
     public static let apiCredentialCategory = "API_CREDENTIAL"
-    /// Délai par appel, SIGTERM au-delà.
-    public static let timeout: TimeInterval = 60
-    /// Resynchronisation : au plus une fois toutes les 6 h, pour capter un jeton remplacé.
-    public static let resyncInterval: TimeInterval = 6 * 3600
+    /// Délai par appel, SIGTERM au-delà : il couvre l'attente du Touch ID.
+    public static let timeout: TimeInterval = 120
     /// Emplacements habituels d'`op`, essayés avant le PATH du shell de login.
     public static let candidatePaths = ["/opt/homebrew/bin/op", "/usr/local/bin/op"]
     /// Préfixe d'un jeton `claude setup-token`.
     public static let yearTokenPrefix = "sk-ant-oat"
-    /// Préfixe d'un jeton de compte de service 1Password.
-    public static let serviceTokenPrefix = "ops_"
-    /// Élément de trousseau de l'app qui garde le jeton du compte de service.
-    public static let serviceAccountKeychainService = "io.github.kodflow.claude-quota-bar.op-service-account"
-    public static let serviceAccountKeychainAccount = "QuotaBar"
 
     /// Chemin d'`op` : emplacements habituels, puis chaque dossier du PATH du shell de login.
     public static func locate(loginPath: String?, isExecutable: (String) -> Bool) -> String? {
@@ -50,40 +41,29 @@ public enum OnePassword {
         return nil
     }
 
-    /// Environnement d'`op` : le jeton du compte de service, et rien qui viserait un autre compte ou
-    /// l'intégration de l'app 1Password (`OP_ACCOUNT`, `OP_SESSION_*`, Connect).
-    public static func environment(base: [String: String], serviceToken: ServiceAccountToken,
-                                   path: String?) -> [String: String] {
-        var environment = base.filter { key, _ in
-            !(key.hasPrefix("OP_SESSION_") || ["OP_ACCOUNT", "OP_CONNECT_HOST", "OP_CONNECT_TOKEN",
-                                                "OP_SERVICE_ACCOUNT_TOKEN"].contains(key))
-        }
-        environment["OP_SERVICE_ACCOUNT_TOKEN"] = serviceToken.value
-        environment["OP_BIOMETRIC_UNLOCK_ENABLED"] = "false"
+    /// Variables retirées de l'environnement d'`op` : rien ne doit le détourner de l'intégration
+    /// de l'app 1Password (compte de service, Connect, session manuelle, biométrie désactivée).
+    public static let strippedVariables: Set<String> = [
+        "OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_HOST", "OP_CONNECT_TOKEN", "OP_BIOMETRIC_UNLOCK_ENABLED",
+    ]
+
+    /// Environnement d'`op` : celui de l'app, sans les variables ci-dessus ni `OP_SESSION_*`.
+    /// `OP_ACCOUNT` est gardé : il choisit le compte 1Password quand il y en a plusieurs.
+    public static func environment(base: [String: String], path: String?) -> [String: String] {
+        var environment = base.filter { key, _ in !key.hasPrefix("OP_SESSION_") && !strippedVariables.contains(key) }
         if let path { environment["PATH"] = path }
         return environment
     }
 
-    public static let whoamiArguments = ["whoami", "--format", "json"]
-    public static let vaultListArguments = ["vault", "list", "--format", "json"]
+    public static let itemListArguments = ["item", "list", "--format", "json"]
+    /// Les éléments à lire arrivent sur l'entrée standard (`-`) : un seul appel pour tous.
+    public static let itemGetArguments = ["item", "get", "-", "--reveal", "--format", "json"]
 
-    public static func itemListArguments(vaultID: String) -> [String]? {
-        guard isValidID(vaultID) else { return nil }
-        return ["item", "list", "--vault", vaultID, "--format", "json"]
-    }
-
-    /// `op item get` de l'élément complet, pour reconnaître le champ e-mail par son id. La sortie contient
-    /// aussi le jeton : elle ne sert qu'à `OnePasswordParser.email`, qui n'en extrait jamais la valeur.
-    public static func emailArguments(_ item: OnePasswordItem) -> [String]? {
-        guard isValidID(item.id), isValidID(item.vaultID) else { return nil }
-        return ["item", "get", item.id, "--vault", item.vaultID, "--format", "json"]
-    }
-
-    /// `op read op://<coffre>/<élément>/credential`, construit à partir des identifiants d'`op`
-    /// (jamais un titre) : un identifiant inattendu est refusé plutôt que glissé dans la référence.
-    public static func readArguments(_ item: OnePasswordItem) -> [String]? {
-        guard isValidID(item.id), isValidID(item.vaultID) else { return nil }
-        return ["read", "op://\(item.vaultID)/\(item.id)/\(credentialField)"]
+    /// Entrée de `op item get -` : liste JSON `[{"id": …}]` des éléments à lire. Un identifiant
+    /// inattendu est écarté plutôt que transmis.
+    public static func itemGetInput(_ items: [OnePasswordItem]) -> Data {
+        let objects = items.filter { isValidID($0.id) }.map { ["id": $0.id] }
+        return (try? JSONSerialization.data(withJSONObject: objects, options: [.sortedKeys])) ?? Data("[]".utf8)
     }
 
     /// Identifiant `op` : lettres et chiffres ASCII seulement, 64 caractères au plus.
@@ -97,14 +77,11 @@ public enum OnePassword {
     }
 }
 
-/// Coffre visible du compte de service.
-public struct OnePasswordVault: Sendable, Equatable {
-    public var id: String
-    public var name: String
-
-    public init(id: String, name: String) {
-        self.id = id
-        self.name = name
+/// Nettoyage d'un jeton lu : espaces et sauts de ligne retirés ; nil s'il reste vide.
+public enum YearToken {
+    public static func sanitize(_ raw: String) -> String? {
+        let cleaned = String(raw.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+        return cleaned.isEmpty ? nil : cleaned
     }
 }
 
@@ -122,6 +99,16 @@ public struct OnePasswordItem: Sendable, Equatable {
         self.updatedAt = updatedAt
         self.tagged = tagged
     }
+
+    /// Du plus récemment modifié au plus ancien ; à date égale ou absente, par id.
+    public static func newestFirst(_ lhs: OnePasswordItem, _ rhs: OnePasswordItem) -> Bool {
+        switch (lhs.updatedAt, rhs.updatedAt) {
+        case let (l?, r?) where l != r: return l > r
+        case (_?, nil): return true
+        case (nil, _?): return false
+        default: return lhs.id < rhs.id
+        }
+    }
 }
 
 /// Jeton d'un an gardé en mémoire : jamais rendu par `description`.
@@ -137,82 +124,110 @@ public struct YearTokenSecret: Sendable, Equatable, CustomStringConvertible, Cus
     public var debugDescription: String { description }
 }
 
-/// Jeton du compte de service (`ops_…`) gardé en mémoire : jamais rendu par `description`.
-public struct ServiceAccountToken: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
-    public let value: String
-
-    public init?(_ raw: String) {
-        guard let cleaned = YearToken.sanitize(raw), cleaned.hasPrefix(OnePassword.serviceTokenPrefix),
-              cleaned.count > OnePassword.serviceTokenPrefix.count else { return nil }
-        value = cleaned
-    }
-
-    public var description: String { "<jeton masqué>" }
-    public var debugDescription: String { description }
-}
-
 /// Lecture des sorties JSON d'`op`.
 public enum OnePasswordParser {
-    /// `op whoami --format json` : vrai si c'est un compte de service.
-    public static func isServiceAccount(_ data: Data) -> Bool {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
-        return (object["user_type"] as? String)?.uppercased() == "SERVICE_ACCOUNT"
-    }
-
-    /// `op vault list --format json`. nil si la sortie n'est pas une liste JSON.
-    public static func vaults(_ data: Data) -> [OnePasswordVault]? {
-        guard let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return nil }
-        return array.compactMap { element in
-            guard let object = element as? [String: Any], let id = object["id"] as? String else { return nil }
-            return OnePasswordVault(id: id, name: (object["name"] as? String) ?? id)
+    /// Valeurs JSON d'une sortie : un objet, une liste, ou plusieurs objets à la suite (forme de
+    /// `op item get -` quand il lit plusieurs éléments).
+    public static func objects(_ data: Data) -> [[String: Any]] {
+        if let json = try? JSONSerialization.jsonObject(with: data) {
+            if let object = json as? [String: Any] { return [object] }
+            if let array = json as? [Any] { return array.compactMap { $0 as? [String: Any] } }
+            return []
+        }
+        return topLevelChunks(data).compactMap { chunk in
+            (try? JSONSerialization.jsonObject(with: chunk)) as? [String: Any]
         }
     }
 
-    /// `op item list --vault <id> --format json` : éléments au tag `quotabar`, ou de catégorie API
-    /// Credential (retenus sous condition). nil si la sortie n'est pas une liste JSON.
+    /// Découpe une suite d'objets JSON `{…}{…}` en morceaux, chaînes et échappements compris.
+    static func topLevelChunks(_ data: Data) -> [Data] {
+        let bytes = [UInt8](data)
+        var chunks: [Data] = []
+        var depth = 0
+        var start: Int?
+        var inString = false
+        var escaped = false
+        for (index, byte) in bytes.enumerated() {
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == UInt8(ascii: "\\") {
+                    escaped = true
+                } else if byte == UInt8(ascii: "\"") {
+                    inString = false
+                }
+                continue
+            }
+            switch byte {
+            case UInt8(ascii: "\""):
+                inString = true
+            case UInt8(ascii: "{"):
+                if depth == 0 { start = index }
+                depth += 1
+            case UInt8(ascii: "}"):
+                guard depth > 0 else { continue }
+                depth -= 1
+                if depth == 0, let begin = start {
+                    chunks.append(Data(bytes[begin...index]))
+                    start = nil
+                }
+            default:
+                break
+            }
+        }
+        return chunks
+    }
+
+    /// Élément décrit par un objet d'`op item list` ou d'`op item get` : retenu s'il porte le
+    /// tag `quotabar` ou s'il est de catégorie API Credential ; nil sinon.
+    public static func item(_ object: [String: Any]) -> OnePasswordItem? {
+        guard let id = object["id"] as? String else { return nil }
+        let vaultID = (object["vault"] as? [String: Any])?["id"] as? String ?? ""
+        let tags = (object["tags"] as? [String] ?? []).map { $0.lowercased() }
+        let tagged = tags.contains(OnePassword.tag)
+        let category = (object["category"] as? String)?.uppercased()
+        guard tagged || category == OnePassword.apiCredentialCategory else { return nil }
+        let updated = (object["updated_at"] as? String).flatMap(RFC3339.parse)
+        return OnePasswordItem(id: id, vaultID: vaultID, updatedAt: updated, tagged: tagged)
+    }
+
+    /// `op item list --format json` : éléments retenus. nil si la sortie n'est pas une liste JSON.
     public static func items(_ data: Data) -> [OnePasswordItem]? {
         guard let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return nil }
-        return array.compactMap { element in
-            guard let object = element as? [String: Any], let id = object["id"] as? String,
-                  let vault = object["vault"] as? [String: Any], let vaultID = vault["id"] as? String else { return nil }
-            let tags = (object["tags"] as? [String] ?? []).map { $0.lowercased() }
-            let tagged = tags.contains(OnePassword.tag)
-            let category = (object["category"] as? String)?.uppercased()
-            guard tagged || category == OnePassword.apiCredentialCategory else { return nil }
-            let updated = (object["updated_at"] as? String).flatMap(RFC3339.parse)
-            return OnePasswordItem(id: id, vaultID: vaultID, updatedAt: updated, tagged: tagged)
-        }
+        return array.compactMap { ($0 as? [String: Any]).flatMap(item) }
     }
 
-    /// E-mail de l'élément, tiré de `op item get --format json` (élément complet : `fields`) ; un objet
-    /// ou une liste de champs est aussi accepté. Les champs sont reconnus par leur `id`, qui ne dépend
-    /// pas de la langue de l'app 1Password : un élément créé en français garde `username` sous le
-    /// libellé « Nom d'utilisateur ». Ordre : libellé `email` (sans casse), puis id `username`, puis type
-    /// `EMAIL`, à condition que la valeur ressemble à un e-mail. Seules les valeurs de ces champs sont
-    /// lues : celle du champ `credential` (le jeton) n'est jamais extraite, il passe par `op read`.
-    public static func email(_ data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        let fields: [Any]
-        if let object = json as? [String: Any] {
-            fields = (object["fields"] as? [Any]) ?? [object]
-        } else if let array = json as? [Any] {
-            fields = array
-        } else {
-            return nil
-        }
+    private static func fields(_ object: [String: Any]) -> [[String: Any]] {
+        ((object["fields"] as? [Any]) ?? [object]).compactMap { $0 as? [String: Any] }
+    }
+
+    /// E-mail d'un élément complet (`fields`). Les champs sont reconnus par leur `id`, qui ne
+    /// dépend pas de la langue de l'app 1Password ; un élément créé en français garde `username`
+    /// sous le libellé « Nom d'utilisateur ». Ordre : libellé `email` (sans casse), puis id
+    /// `username`, puis type `EMAIL`, à condition que la valeur ressemble à un e-mail.
+    public static func email(_ object: [String: Any]) -> String? {
         let rules: [([String: Any]) -> Bool] = [
             { normalized($0["label"]) == OnePassword.emailField },
             { normalized($0["id"]) == OnePassword.usernameFieldID },
             { normalized($0["type"]) == OnePassword.emailFieldType },
         ]
+        let all = fields(object)
         for rule in rules {
-            for case let field as [String: Any] in fields where rule(field) {
+            for field in all where rule(field) {
                 guard let value = field["value"] as? String else { continue }
                 let email = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 if EmailIdentity.isPlausible(email) { return email }
             }
         }
         return nil
+    }
+
+    /// Jeton d'un an du champ `credential` (id, sinon libellé), nil s'il manque ou n'en est pas un.
+    public static func credential(_ object: [String: Any]) -> YearTokenSecret? {
+        let all = fields(object)
+        let field = all.first { normalized($0["id"]) == OnePassword.credentialField }
+            ?? all.first { normalized($0["label"]) == OnePassword.credentialField }
+        return (field?["value"] as? String).flatMap(YearTokenSecret.init)
     }
 
     private static func normalized(_ value: Any?) -> String? {
@@ -222,9 +237,9 @@ public enum OnePasswordParser {
 
 // MARK: - Exécution de commandes
 
-/// Issue d'une commande : seule la sortie standard est gardée, en mémoire.
+/// Issue d'une commande : sorties gardées en mémoire seulement.
 public enum CommandOutcome: Sendable, Equatable {
-    case exited(status: Int32, stdout: Data)
+    case exited(status: Int32, stdout: Data, stderr: Data)
     /// Délai dépassé : SIGTERM envoyé.
     case timedOut
     case launchFailed
@@ -233,12 +248,12 @@ public enum CommandOutcome: Sendable, Equatable {
 
 /// Port d'exécution : `ProcessCommandRunner` en production, un double dans les tests.
 public protocol CommandRunner: Sendable {
-    func run(executable: String, arguments: [String], environment: [String: String]?,
+    func run(executable: String, arguments: [String], input: Data?, environment: [String: String]?,
              timeout: TimeInterval) async -> CommandOutcome
 }
 
-/// Exécution par `Process`, hors du thread principal. Entrée sur `/dev/null`, erreur jetée, sortie
-/// lue en mémoire. Au-delà du délai ou à l'annulation de la tâche : SIGTERM.
+/// Exécution par `Process`, hors du thread principal. Entrée : `input` (puis fermée) ou
+/// `/dev/null` ; sorties lues en mémoire. Au-delà du délai ou à l'annulation de la tâche : SIGTERM.
 public struct ProcessCommandRunner: CommandRunner {
     /// Grâce après SIGTERM avant de cesser d'attendre.
     public var grace: TimeInterval
@@ -247,14 +262,14 @@ public struct ProcessCommandRunner: CommandRunner {
         self.grace = grace
     }
 
-    public func run(executable: String, arguments: [String], environment: [String: String]?,
+    public func run(executable: String, arguments: [String], input: Data?, environment: [String: String]?,
                     timeout: TimeInterval) async -> CommandOutcome {
         let box = RunningProcess()
         let grace = grace
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<CommandOutcome, Never>) in
                 DispatchQueue.global(qos: .utility).async {
-                    continuation.resume(returning: box.runBlocking(executable: executable, arguments: arguments,
+                    continuation.resume(returning: box.runBlocking(executable: executable, arguments: arguments, input: input,
                                                                    environment: environment, timeout: timeout, grace: grace))
                 }
             }
@@ -284,16 +299,18 @@ private final class RunningProcess: @unchecked Sendable {
         return cancelled
     }
 
-    func runBlocking(executable: String, arguments: [String], environment: [String: String]?,
+    func runBlocking(executable: String, arguments: [String], input: Data?, environment: [String: String]?,
                      timeout: TimeInterval, grace: TimeInterval) -> CommandOutcome {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         if let environment { process.environment = environment }
-        process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let pipe = Pipe()
-        process.standardOutput = pipe
+        let stdin = Pipe()
+        process.standardInput = input == nil ? FileHandle.nullDevice : stdin
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
 
@@ -311,12 +328,24 @@ private final class RunningProcess: @unchecked Sendable {
         self.process = process
         lock.unlock()
 
-        // Lecture continue : un tampon de tube plein bloquerait le processus.
+        // Lecture continue des deux sorties, écriture de l'entrée à part : un tampon de tube
+        // plein bloquerait le processus.
         let output = OutputCollector()
-        let readDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            output.set(pipe.fileHandleForReading.readDataToEndOfFile())
-            readDone.signal()
+        let errors = OutputCollector()
+        let readDone = DispatchGroup()
+        for (pipe, collector) in [(stdout, output), (stderr, errors)] {
+            readDone.enter()
+            DispatchQueue.global(qos: .utility).async {
+                collector.set(pipe.fileHandleForReading.readDataToEndOfFile())
+                readDone.leave()
+            }
+        }
+        if let input {
+            DispatchQueue.global(qos: .utility).async {
+                let handle = stdin.fileHandleForWriting
+                try? handle.write(contentsOf: input)
+                try? handle.close()
+            }
         }
 
         // Attente par tranches : une annulation n'attend pas la fin du délai.
@@ -331,7 +360,7 @@ private final class RunningProcess: @unchecked Sendable {
             return isCancelled ? .cancelled : .timedOut
         }
         guard readDone.wait(timeout: .now() + grace) == .success else { return .timedOut }
-        return .exited(status: process.terminationStatus, stdout: output.get())
+        return .exited(status: process.terminationStatus, stdout: output.get(), stderr: errors.get())
     }
 }
 
@@ -352,83 +381,110 @@ private final class OutputCollector: @unchecked Sendable {
     }
 }
 
-// MARK: - Recherche
+// MARK: - Échecs
+
+/// Pourquoi 1Password n'a rien donné : affiché tel quel dans le panneau, avec « Réessayer ».
+public enum OnePasswordUnavailable: Error, Sendable, Equatable {
+    /// `op` introuvable.
+    case notInstalled
+    /// Intégration de l'app 1Password désactivée, app absente ou aucun compte connecté.
+    case integrationOff
+    /// Autorisation refusée ou fenêtre de déverrouillage fermée.
+    case denied
+    /// `op` a répondu en échec pour une autre raison (réseau, sortie illisible…).
+    case failed
+    /// Aucune réponse dans le délai : SIGTERM envoyé.
+    case timedOut
+    case cancelled
+
+    /// Classe un échec d'`op` d'après son erreur standard, qui n'est jamais gardée ni affichée.
+    public static func classify(stderr: Data) -> OnePasswordUnavailable {
+        let text = String(decoding: stderr, as: UTF8.self).lowercased()
+        let denied = ["dismissed", "denied", "cancelled", "canceled", "not authorized"]
+        if denied.contains(where: text.contains) { return .denied }
+        let off = ["app integration", "desktop app", "not currently signed in", "no account", "not signed in",
+                   "sign in", "signin", "connect to 1password"]
+        if off.contains(where: text.contains) { return .integrationOff }
+        return .failed
+    }
+
+    /// Phrase du panneau.
+    public var message: String {
+        switch self {
+        case .notInstalled:
+            return "op introuvable : installez la CLI 1Password (/opt/homebrew/bin, /usr/local/bin ou PATH du shell)."
+        case .integrationOff:
+            return "1Password n'autorise pas op : activez « Intégrer avec la CLI 1Password » dans 1Password > Réglages > Développeur."
+        case .denied: return "Autorisation 1Password refusée ou fermée."
+        case .failed: return "op a échoué (réseau ou réponse illisible)."
+        case .timedOut: return "1Password n'a pas répondu en \(Int(OnePassword.timeout)) s."
+        case .cancelled: return "Lecture 1Password annulée."
+        }
+    }
+}
+
+// MARK: - Lecture
 
 /// Ce que 1Password a donné pour un e-mail.
 public enum OnePasswordEntry: Sendable, Equatable {
     case found(YearTokenSecret)
-    /// Aucun élément dont le champ `email` est cet e-mail.
+    /// Aucun élément dont l'e-mail est celui-ci.
     case notFound
-    /// Un élément au tag `quotabar` correspond, mais son champ `credential` n'est pas un jeton
-    /// `claude setup-token` ou n'a pas pu être lu.
+    /// Un élément au tag `quotabar` correspond, mais son `credential` n'est pas un jeton
+    /// `claude setup-token`.
     case invalid
 }
 
-/// Issue d'un passage `op`.
-public enum OnePasswordLookup: Sendable, Equatable {
-    public enum Unavailable: Error, Sendable, Equatable {
-        /// `op` introuvable.
-        case notInstalled
-        /// Aucun jeton de compte de service rangé : `op` n'est pas appelé.
-        case noServiceToken
-        /// Le jeton ne correspond pas à un compte de service (`op whoami`).
-        case notServiceAccount
-        /// `op` a répondu en échec (jeton refusé, réseau, quota de requêtes…).
-        case failed
-        /// Aucune réponse dans le délai : SIGTERM envoyé.
-        case timedOut
-        case cancelled
-    }
-
-    case unavailable(Unavailable)
-    /// Résultat par e-mail normalisé (`EmailIdentity.normalize`).
-    case completed([String: OnePasswordEntry])
-
-    public func entry(for email: String) -> OnePasswordEntry? {
-        guard case .completed(let entries) = self else { return nil }
-        return entries[EmailIdentity.normalize(email)]
-    }
-
-    public var isAvailable: Bool {
-        if case .completed = self { return true }
-        return false
-    }
-}
-
-/// Balayage des coffres visibles : jeton valable par e-mail (élément le plus récent), e-mails dont
-/// l'élément au tag `quotabar` n'a pas de jeton valable.
+/// Résultat d'une lecture : jeton par e-mail normalisé (élément le plus récent), e-mails dont
+/// l'élément au tag `quotabar` n'a pas de jeton valable, et l'élément retenu pour chaque e-mail
+/// (identifiants seulement), pour relire un compte sans tout relister.
 public struct OnePasswordScan: Sendable, Equatable {
-    public var vaults: [OnePasswordVault]
-    /// Jeton par e-mail normalisé.
     public var tokens: [String: YearTokenSecret]
     public var invalid: Set<String>
+    public var items: [String: OnePasswordItem]
 
-    public init(vaults: [OnePasswordVault] = [], tokens: [String: YearTokenSecret] = [:], invalid: Set<String> = []) {
-        self.vaults = vaults
+    public init(tokens: [String: YearTokenSecret] = [:], invalid: Set<String> = [],
+                items: [String: OnePasswordItem] = [:]) {
         self.tokens = tokens
         self.invalid = invalid
+        self.items = items
     }
 
-    /// Résultat pour ces e-mails.
-    public func lookup(emails: [String]) -> OnePasswordLookup {
-        var entries: [String: OnePasswordEntry] = [:]
-        for email in emails where EmailIdentity.isPlausible(email) {
-            let key = EmailIdentity.normalize(email)
-            if let secret = tokens[key] {
-                entries[key] = .found(secret)
-            } else {
-                entries[key] = invalid.contains(key) ? .invalid : .notFound
+    public func entry(for email: String) -> OnePasswordEntry {
+        let key = EmailIdentity.normalize(email)
+        if let secret = tokens[key] { return .found(secret) }
+        return invalid.contains(key) ? .invalid : .notFound
+    }
+
+    /// Construit le résultat à partir des objets complets d'`op item get` : du plus récent au plus
+    /// ancien, le premier jeton valable par e-mail l'emporte.
+    public static func make(objects: [[String: Any]]) -> OnePasswordScan {
+        var entries: [(item: OnePasswordItem, object: [String: Any])] = []
+        for object in objects {
+            if let item = OnePasswordParser.item(object) { entries.append((item, object)) }
+        }
+        entries.sort { OnePasswordItem.newestFirst($0.item, $1.item) }
+        var scan = OnePasswordScan()
+        for (item, object) in entries {
+            guard let found = OnePasswordParser.email(object) else { continue }
+            let email = EmailIdentity.normalize(found)
+            guard scan.tokens[email] == nil else { continue }
+            if let secret = OnePasswordParser.credential(object) {
+                scan.tokens[email] = secret
+                scan.invalid.remove(email)
+                scan.items[email] = item
+            } else if item.tagged {
+                // Sans tag, un élément API Credential sans jeton d'un an est simplement ignoré.
+                scan.invalid.insert(email)
+                if scan.items[email] == nil { scan.items[email] = item }
             }
         }
-        return .completed(entries)
+        return scan
     }
 }
 
-/// Passages `op` : balayage des coffres, recherche pour des comptes, vérification d'un jeton de
-/// compte de service. Aucun appel quand il n'y a rien à chercher.
-public struct OnePasswordImporter<Runner: CommandRunner>: Sendable {
-    public typealias Unavailable = OnePasswordLookup.Unavailable
-
+/// Appels `op` regroupés. Aucun appel quand il n'y a rien à lire.
+public struct OnePasswordReader<Runner: CommandRunner>: Sendable {
     public let runner: Runner
     public let executable: String
     public let environment: [String: String]?
@@ -442,198 +498,39 @@ public struct OnePasswordImporter<Runner: CommandRunner>: Sendable {
         self.timeout = timeout
     }
 
-    /// Recherche pour ces e-mails : un balayage qui s'arrête dès que chacun a son jeton.
-    public func lookup(emails: [String]) async -> OnePasswordLookup {
-        let wanted = Set(emails.filter(EmailIdentity.isPlausible).map(EmailIdentity.normalize))
-        guard !wanted.isEmpty else { return .completed([:]) }
-        switch await scan(wanted: wanted) {
-        case .success(let scan): return scan.lookup(emails: Array(wanted))
-        case .failure(let reason): return .unavailable(reason)
-        }
-    }
-
-    /// Vérification d'un jeton avant de le ranger : `op whoami` doit dire compte de service, puis
-    /// balayage complet (coffres visibles, jetons trouvés).
-    public func verifyServiceAccount() async -> Result<OnePasswordScan, Unavailable> {
-        switch await run(OnePassword.whoamiArguments) {
+    /// Lecture complète : `op item list`, puis un seul `op item get -` pour les éléments retenus.
+    /// Deux appels au plus.
+    public func readAll() async -> Result<OnePasswordScan, OnePasswordUnavailable> {
+        let listed: [OnePasswordItem]
+        switch await run(OnePassword.itemListArguments, input: nil) {
         case .success(let data):
-            guard OnePasswordParser.isServiceAccount(data) else { return .failure(.notServiceAccount) }
+            guard let items = OnePasswordParser.items(data) else { return .failure(.failed) }
+            listed = items
         case .failure(let reason):
             return .failure(reason)
         }
-        return await scan(wanted: nil)
+        return await read(items: listed)
     }
 
-    /// `op vault list`, `op item list --vault <id>` par coffre, puis, du plus récent au plus ancien,
-    /// le champ `email` de chaque élément et `op read` pour un e-mail cherché sans jeton encore.
-    /// `wanted` nil : tous les e-mails.
-    public func scan(wanted: Set<String>?) async -> Result<OnePasswordScan, Unavailable> {
-        var result = OnePasswordScan()
-        switch await run(OnePassword.vaultListArguments) {
-        case .success(let data):
-            guard let vaults = OnePasswordParser.vaults(data) else { return .failure(.failed) }
-            result.vaults = vaults
-        case .failure(let reason):
-            return .failure(reason)
+    /// Lecture de ces éléments seulement, en un appel (relecture d'un compte).
+    public func read(items: [OnePasswordItem]) async -> Result<OnePasswordScan, OnePasswordUnavailable> {
+        let wanted = items.filter { OnePassword.isValidID($0.id) }
+        guard !wanted.isEmpty else { return .success(OnePasswordScan()) }
+        switch await run(OnePassword.itemGetArguments, input: OnePassword.itemGetInput(wanted)) {
+        case .success(let data): return .success(OnePasswordScan.make(objects: OnePasswordParser.objects(data)))
+        case .failure(let reason): return .failure(reason)
         }
-
-        var items: [OnePasswordItem] = []
-        for vault in result.vaults {
-            guard let arguments = OnePassword.itemListArguments(vaultID: vault.id) else { continue }
-            switch await run(arguments) {
-            case .success(let data):
-                items += OnePasswordParser.items(data) ?? []
-            case .failure(.failed):
-                continue
-            case .failure(let reason):
-                return .failure(reason)
-            }
-        }
-
-        // Plusieurs éléments pour le même e-mail : le plus récemment modifié l'emporte.
-        let ordered = items.sorted { lhs, rhs in
-            switch (lhs.updatedAt, rhs.updatedAt) {
-            case let (l?, r?) where l != r: return l > r
-            case (_?, nil): return true
-            case (nil, _?): return false
-            default: return lhs.id < rhs.id
-            }
-        }
-        for item in ordered {
-            if let wanted, wanted.isSubset(of: Set(result.tokens.keys)) { break }
-            guard let emailArguments = OnePassword.emailArguments(item),
-                  let readArguments = OnePassword.readArguments(item) else { continue }
-            let email: String
-            switch await run(emailArguments) {
-            case .success(let data):
-                guard let found = OnePasswordParser.email(data) else { continue }
-                email = EmailIdentity.normalize(found)
-            case .failure(.failed):
-                continue
-            case .failure(let reason):
-                return .failure(reason)
-            }
-            if let wanted, !wanted.contains(email) { continue }
-            guard result.tokens[email] == nil else { continue }
-            switch await run(readArguments) {
-            case .success(let data):
-                if let secret = String(data: data, encoding: .utf8).flatMap(YearTokenSecret.init) {
-                    result.tokens[email] = secret
-                    result.invalid.remove(email)
-                } else if item.tagged {
-                    // Sans tag, un élément API Credential qui n'a pas de jeton d'un an est
-                    // simplement ignoré.
-                    result.invalid.insert(email)
-                }
-            case .failure(.failed):
-                if item.tagged { result.invalid.insert(email) }
-            case .failure(let reason):
-                return .failure(reason)
-            }
-        }
-        return .success(result)
     }
 
-    private func run(_ arguments: [String]) async -> Result<Data, Unavailable> {
+    private func run(_ arguments: [String], input: Data?) async -> Result<Data, OnePasswordUnavailable> {
         if Task.isCancelled { return .failure(.cancelled) }
-        switch await runner.run(executable: executable, arguments: arguments, environment: environment, timeout: timeout) {
-        case .exited(0, let data): return .success(data)
-        case .exited: return .failure(.failed)
+        switch await runner.run(executable: executable, arguments: arguments, input: input,
+                                environment: environment, timeout: timeout) {
+        case .exited(0, let data, _): return .success(data)
+        case .exited(_, _, let stderr): return .failure(OnePasswordUnavailable.classify(stderr: stderr))
         case .timedOut: return .failure(.timedOut)
         case .launchFailed: return .failure(.notInstalled)
         case .cancelled: return .failure(.cancelled)
         }
-    }
-}
-
-// MARK: - Règles de déclenchement
-
-/// Quand appeler `op` : jamais dans la boucle de lecture.
-public enum OnePasswordTrigger: Sendable, Equatable {
-    /// Nouveau compte : avant le login privé.
-    case accountAdded
-    /// Une fois au lancement, un seul passage pour tous les comptes.
-    case startup
-    /// « Importer depuis 1Password ».
-    case manual
-    /// Le jeton d'un an rangé a reçu un 401.
-    case unauthorized
-    /// Resynchronisation, au plus toutes les 6 h.
-    case resync
-    /// Nouveau jeton de compte de service vérifié et rangé.
-    case rotation
-}
-
-/// Ajout d'un compte : jeton importé tout de suite, sinon login privé (une fois).
-public enum AddAccountPlan: Sendable, Equatable {
-    case importToken(YearTokenSecret)
-    case privateLogin
-}
-
-public enum OnePasswordRules {
-    /// Jeton trouvé : il est importé et les quotas s'affichent ; sinon (aucun élément, élément
-    /// invalide, pas de compte de service, `op` absent ou en échec) le login privé part, sans
-    /// message bloquant.
-    public static func planForNewAccount(email: String, lookup: OnePasswordLookup) -> AddAccountPlan {
-        if case .found(let secret)? = lookup.entry(for: email) { return .importToken(secret) }
-        return .privateLogin
-    }
-
-    /// Un geste explicite (ajout, import) range toujours le jeton trouvé. Un passage automatique
-    /// ne réécrit le trousseau que si le jeton a changé : jamais le même jeton (refusé ou non).
-    public static func shouldReplace(current: String?, with secret: YearTokenSecret, trigger: OnePasswordTrigger) -> Bool {
-        switch trigger {
-        case .manual, .accountAdded: return true
-        case .startup, .unauthorized, .resync, .rotation: return current.flatMap(YearToken.sanitize) != secret.value
-        }
-    }
-
-    /// Resynchronisation due : jamais faite, ou la dernière date d'au moins 6 h.
-    public static func resyncDue(last: Date?, now: Date) -> Bool {
-        guard let last else { return true }
-        return now.timeIntervalSince(last) >= OnePassword.resyncInterval
-    }
-}
-
-/// Après un 401 du jeton d'un an : un seul passage `op` par compte, jusqu'à ce qu'une lecture
-/// réussisse ou qu'un nouveau jeton soit rangé.
-public struct UnauthorizedImportGuard: Sendable, Equatable {
-    public private(set) var attempted: Set<UUID> = []
-
-    public init() {}
-
-    /// Vrai la première fois seulement ; le passage est alors compté comme fait.
-    public mutating func shouldImport(_ id: UUID) -> Bool {
-        attempted.insert(id).inserted
-    }
-
-    /// Lecture réussie ou nouveau jeton rangé : un prochain 401 pourra relancer un passage.
-    public mutating func reset(_ id: UUID) {
-        attempted.remove(id)
-    }
-}
-
-/// Compte-rendu sans secret d'un jeton de compte de service vérifié.
-public struct ServiceAccountReport: Sendable, Equatable {
-    /// Noms des coffres visibles.
-    public var vaults: [String]
-    /// Nombre de jetons d'un an valables trouvés (un par e-mail).
-    public var tokenCount: Int
-    /// Comptes suivis qui ont un jeton dans 1Password.
-    public var matched: [String]
-    /// Comptes suivis sans jeton dans 1Password.
-    public var withoutToken: [String]
-    /// E-mails présents dans 1Password mais pas suivis : à proposer, jamais ajoutés seuls.
-    public var untracked: [String]
-
-    public static func make(scan: OnePasswordScan, trackedEmails: [String]) -> ServiceAccountReport {
-        let tracked = trackedEmails.filter(EmailIdentity.isPlausible)
-        let trackedKeys = Set(tracked.map(EmailIdentity.normalize))
-        return ServiceAccountReport(
-            vaults: scan.vaults.map(\.name).sorted(),
-            tokenCount: scan.tokens.count,
-            matched: tracked.filter { scan.tokens[EmailIdentity.normalize($0)] != nil }.sorted(),
-            withoutToken: tracked.filter { scan.tokens[EmailIdentity.normalize($0)] == nil }.sorted(),
-            untracked: scan.tokens.keys.filter { !trackedKeys.contains($0) }.sorted())
     }
 }

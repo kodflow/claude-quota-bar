@@ -1,8 +1,8 @@
 import Foundation
 
 /// Intervalle de lecture de base choisi par l'utilisateur : des valeurs fixes, jamais un champ libre.
-/// Seul l'intervalle de base change ; le backoff 429 et le renouvellement délégué de
-/// `PollPlan.nextDelay(after:now:refresh:)` gardent leur logique.
+/// Seul l'intervalle de base change ; le backoff 429 de `PollPlan.nextDelay(after:)` garde sa
+/// logique, et `FallbackThrottle` espace toujours deux requêtes d'un compte d'au moins 15 min.
 public enum RefreshInterval {
     /// Choix proposés, en minutes.
     public static let allowedMinutes = [1, 2, 5, 10, 15]
