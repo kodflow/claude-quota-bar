@@ -1216,8 +1216,18 @@ final class AccountsModel: ObservableObject {
         } catch {
             return false
         }
-        // Pendant l'écriture, hors du fil principal : le compte a pu être ajouté par ailleurs.
-        guard !accounts.contains(where: { $0.id == account.id || EmailIdentity.same($0.email, email) }) else { return false }
+        // Pendant l'écriture, hors du fil principal : l'ajout a pu être annulé, ou le compte (ou
+        // son slug) pris par un autre ajout.
+        guard !Task.isCancelled,
+              !accounts.contains(where: { $0.id == account.id || EmailIdentity.same($0.email, email) }) else { return false }
+        var account = account
+        if account.dir == managedDir(slug: account.slug),
+           accounts.contains(where: { $0.slug == account.slug || $0.dir == account.dir }) {
+            let fresh = newAccount(email: email)
+            account.slug = fresh.slug
+            account.dir = fresh.dir
+        }
+        guard !accounts.contains(where: { $0.slug == account.slug || $0.dir == account.dir }) else { return false }
         markYearToken(email: email, origin: .vault)
         accounts.append(account)
         var state = AccountPollState()
