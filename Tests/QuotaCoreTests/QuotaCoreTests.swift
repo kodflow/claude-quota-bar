@@ -151,59 +151,16 @@ func decode(_ raw: String) throws -> UsageSnapshot {
     #expect(RFC3339.parse("") == nil)
 }
 
-// MARK: - Nom d'entrée trousseau
+// MARK: - Chemins de dossiers
 
-@Test func keychainServiceHashForDefaultClaudeDir() {
-    let service = KeychainNaming.service(forConfigDir: "/Users/alice/.claude", home: "/Users/alice")
-    #expect(service == "Claude Code-credentials-5ac5e874")
-}
-
-@Test func keychainServiceNormalizesPath() {
+@Test func configPathNormalizes() {
     let home = "/Users/alice"
-    let expected = "Claude Code-credentials-5ac5e874"
-    #expect(KeychainNaming.service(forConfigDir: "~/.claude", home: home) == expected)
-    #expect(KeychainNaming.service(forConfigDir: "/Users/alice/.claude/", home: home) == expected)
-    #expect(KeychainNaming.service(forConfigDir: "/Users/alice/x/../.claude", home: home) == expected)
-}
-
-@Test func keychainServiceNFC() {
-    // « é » décomposé (e + U+0301) et composé doivent donner le même nom.
-    let decomposed = "/Users/e\u{0301}lise/.claude"
-    let composed = "/Users/\u{00E9}lise/.claude"
-    #expect(KeychainNaming.service(forConfigDir: decomposed, home: "/") == KeychainNaming.service(forConfigDir: composed, home: "/"))
-}
-
-@Test func defaultDirHasBothCandidates() {
-    let home = "/Users/alice"
-    #expect(KeychainNaming.candidateServices(forConfigDir: "/Users/alice/.claude", home: home)
-        == ["Claude Code-credentials-5ac5e874", "Claude Code-credentials"])
-    #expect(KeychainNaming.candidateServices(forConfigDir: "/Users/alice/.claude-perso", home: home).count == 1)
-}
-
-@Test func sha256KnownVectors() {
-    #expect(SHA256.hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
-    #expect(SHA256.hex(Array("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-    let long = Array("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".utf8)
-    #expect(SHA256.hex(long) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
-}
-
-// MARK: - Identifiants
-
-@Test func credentialsDecoding() throws {
-    let raw = #"{"claudeAiOauth": {"accessToken": "sekret-xyz", "refreshToken": "r", "expiresAt": 1790000000000, "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x", "scopes": ["user:profile"]}, "mcpOAuth": {}}"#
-    let creds = try OAuthCredentialsDecoder.decode(Data(raw.utf8))
-    #expect(creds.subscriptionType == "max")
-    #expect(creds.hasRefreshToken)
-    #expect(creds.expiresAt == Date(timeIntervalSince1970: 1_790_000_000))
-    #expect(!creds.description.contains("sekret") && !String(reflecting: creds).contains("sekret"))
-}
-
-@Test func credentialsErrors() {
-    #expect(throws: CredentialsDecodingError.missingOAuthBlock) { try OAuthCredentialsDecoder.decode(Data("{}".utf8)) }
-    #expect(throws: CredentialsDecodingError.overflowNotSupported) { try OAuthCredentialsDecoder.decode(Data(#"{"keychainOverflow": "x"}"#.utf8)) }
-    #expect(throws: CredentialsDecodingError.missingAccessToken) { try OAuthCredentialsDecoder.decode(Data(#"{"claudeAiOauth": {"accessToken": ""}}"#.utf8)) }
-    let dead = try? OAuthCredentialsDecoder.decode(Data(#"{"claudeAiOauth": {"accessToken": "a", "refreshToken": ""}}"#.utf8))
-    #expect(dead?.hasRefreshToken == false)
+    let expected = "/Users/alice/.claude"
+    #expect(ConfigPath.normalize("~/.claude", home: home) == expected)
+    #expect(ConfigPath.normalize("/Users/alice/.claude/", home: home) == expected)
+    #expect(ConfigPath.normalize("/Users/alice/x/../.claude", home: home) == expected)
+    // « é » décomposé (e + U+0301) et composé donnent le même chemin.
+    #expect(ConfigPath.normalize("/Users/e\u{0301}lise", home: "/") == ConfigPath.normalize("/Users/\u{00E9}lise", home: "/"))
 }
 
 // MARK: - Backoff et planification
@@ -331,7 +288,7 @@ struct FakeTransport: HTTPTransport {
     #expect(found == [".claude", ".claude-pro"])
 }
 
-// MARK: - Comptes v2, slug, services trousseau
+// MARK: - Comptes v2, slug, compte par défaut
 
 @Test func slugFolding() {
     #expect(Slug.make("Pro 200") == "pro-200")
@@ -343,28 +300,25 @@ struct FakeTransport: HTTPTransport {
     #expect(Slug.unique("Perso", taken: ["pro"]) == "perso")
 }
 
-@Test func secureStorageServiceHashesRawPath() {
-    // sha256("/Users/alice/.claude")[:8] = 5ac5e874, la règle est la même que pour CLAUDE_CONFIG_DIR.
-    #expect(KeychainNaming.service(forSecureStorageDir: "/Users/alice/.claude") == "Claude Code-credentials-5ac5e874")
-    // Valeur vide : pas de suffixe, comme dans Claude Code.
-    #expect(KeychainNaming.service(forSecureStorageDir: "") == "Claude Code-credentials")
-    // Pas de normalisation de chemin : la barre finale change le hachage.
-    #expect(KeychainNaming.service(forSecureStorageDir: "/Users/alice/.claude/") != "Claude Code-credentials-5ac5e874")
-    // NFC appliqué.
-    #expect(KeychainNaming.service(forSecureStorageDir: "/tmp/e\u{0301}") == KeychainNaming.service(forSecureStorageDir: "/tmp/\u{00e9}"))
+@Test func detectedDirsAreComparedNormalized() {
+    let home = "/Users/alice"
+    let candidates = ["/Users/alice/.claude", "/Users/alice/.claude-pro", "/Users/alice/x/../.claude-perso"]
+    let untracked = ConfigDirDiscovery.untracked(candidates: candidates,
+                                                 trackedDirs: ["~/.claude/", "/Users/alice/.claude-perso"], home: home)
+    // Le chemin d'origine est rendu tel quel pour l'affichage.
+    #expect(untracked == ["/Users/alice/.claude-pro"])
 }
 
-@Test func accountServicesFollowStorageRule() {
+@Test func defaultAccountIsTheImportedClaudeDir() {
     let home = "/Users/alice"
     let managed = AccountConfig(name: "Perso", slug: "perso", dir: "/Users/alice/.claude-usage/perso", storage: .secureStorageDir)
-    #expect(managed.keychainServices(home: home) == [KeychainNaming.service(forSecureStorageDir: "/Users/alice/.claude-usage/perso")])
-    #expect(managed.environmentKey == "CLAUDE_SECURESTORAGE_CONFIG_DIR")
     #expect(managed.isSwitchable(usageRoot: "/Users/alice/.claude-usage"))
-    let imported = AccountConfig(name: "Principal", slug: "principal", dir: "/Users/alice/.claude", storage: .configDir)
-    #expect(imported.keychainServices(home: home) == ["Claude Code-credentials-5ac5e874", "Claude Code-credentials"])
-    #expect(imported.environmentKey == "CLAUDE_CONFIG_DIR")
+    #expect(!managed.isDefaultConfigDir(home: home))
+    let imported = AccountConfig(name: "Principal", slug: "principal", dir: "/Users/alice/.claude/", storage: .configDir)
     #expect(!imported.isSwitchable(usageRoot: "/Users/alice/.claude-usage"))
-    #expect(KeychainNaming.defaultActiveService(home: home) == "Claude Code-credentials-5ac5e874")
+    #expect(imported.isDefaultConfigDir(home: home))
+    let other = AccountConfig(name: "Autre", slug: "autre", dir: "/Users/alice/.claude-perso", storage: .configDir)
+    #expect(!other.isDefaultConfigDir(home: home))
 }
 
 @Test func accountStoreMigratesV1() throws {
@@ -413,12 +367,6 @@ struct FakeTransport: HTTPTransport {
     #expect(ActiveAccountResolver.resolve(accounts: [pro, principal], activeSlug: nil, home: home) == principal)
     #expect(ActiveAccountResolver.resolve(accounts: [pro, principal], activeSlug: "pro", home: home) == pro)
     #expect(ActiveAccountResolver.resolve(accounts: [pro, principal], activeSlug: "inconnu", home: home) == nil)
-    // Identité connectée dans l'emplacement actif : elle prime, sans casse ; inconnue ou absente : slug.
-    var gmail = principal
-    gmail.email = "Someone@Example.com"
-    #expect(ActiveAccountResolver.resolve(accounts: [pro, gmail], activeSlug: "pro", activeIdentityEmail: "someone@example.com", home: home) == gmail)
-    #expect(ActiveAccountResolver.resolve(accounts: [pro, gmail], activeSlug: "pro", activeIdentityEmail: "autre@example.com", home: home) == pro)
-    #expect(ActiveAccountResolver.resolve(accounts: [pro, gmail], activeSlug: "pro", activeIdentityEmail: nil, home: home) == pro)
     try file.clear()
     #expect(file.read() == nil)
 }
@@ -727,315 +675,6 @@ private func stack(_ heights: [Double]) -> (rows: [ClosedRange<Double>], content
     let focused = RowSnap.layout(rows: mixed, contentHeight: mixedContent, maxViewport: 220, focus: 9, currentOffset: 0)
     #expect(focused.offset == mixed[9].lowerBound)
     #expect(focused.offset + focused.viewport >= mixed[9].upperBound)
-}
-
-// MARK: - Renouvellement délégué (T5)
-
-@Test func refreshTriggerFollowsExpiryRefreshTokenAnd401() {
-    let policy = RefreshPolicy()
-    let now = Date(timeIntervalSince1970: 3_000_000)
-    // Loin de l'échéance : rien.
-    #expect(policy.trigger(expiresAt: now.addingTimeInterval(3600), hasRefreshToken: true, now: now) == nil)
-    // Exactement 5 min : pas encore ; juste en dessous : oui.
-    #expect(policy.trigger(expiresAt: now.addingTimeInterval(300), hasRefreshToken: true, now: now) == nil)
-    #expect(policy.trigger(expiresAt: now.addingTimeInterval(299), hasRefreshToken: true, now: now) == .expiringSoon)
-    #expect(policy.trigger(expiresAt: now, hasRefreshToken: true, now: now) == .expired)
-    #expect(policy.trigger(expiresAt: now.addingTimeInterval(-60), hasRefreshToken: true, now: now) == .expired)
-    // 401 avec un jeton apparemment valide.
-    #expect(policy.trigger(expiresAt: now.addingTimeInterval(3600), hasRefreshToken: true, got401: true, now: now) == .unauthorized)
-    #expect(policy.trigger(expiresAt: nil, hasRefreshToken: true, got401: true, now: now) == .unauthorized)
-    // Sans échéance connue ni 401 : rien.
-    #expect(policy.trigger(expiresAt: nil, hasRefreshToken: true, now: now) == nil)
-    // Refresh token vide : jamais de renouvellement, le login est mort.
-    #expect(policy.trigger(expiresAt: now.addingTimeInterval(-60), hasRefreshToken: false, now: now) == nil)
-    #expect(policy.trigger(expiresAt: now, hasRefreshToken: false, got401: true, now: now) == nil)
-}
-
-@Test func refreshSuccessIsAnAdvancingExpiry() {
-    let t = Date(timeIntervalSince1970: 3_000_000)
-    #expect(RefreshPolicy.didAdvance(before: t, after: t.addingTimeInterval(1)))
-    #expect(!RefreshPolicy.didAdvance(before: t, after: t))
-    #expect(!RefreshPolicy.didAdvance(before: t, after: t.addingTimeInterval(-1)))
-    #expect(!RefreshPolicy.didAdvance(before: t, after: nil))
-    #expect(RefreshPolicy.didAdvance(before: nil, after: t))
-}
-
-@Test func refreshBackoffIsOneFiveFifteenMinutes() {
-    let policy = RefreshPolicy()
-    #expect(policy.backoff(consecutiveFailures: 0) == 60)
-    #expect(policy.backoff(consecutiveFailures: 1) == 60)
-    #expect(policy.backoff(consecutiveFailures: 2) == 300)
-    #expect(policy.backoff(consecutiveFailures: 3) == 900)
-    #expect(policy.backoff(consecutiveFailures: 10) == 900)
-}
-
-@Test func refreshStateLocksBacksOffAndTurnsDefinitive() {
-    let policy = RefreshPolicy()
-    let t0 = Date(timeIntervalSince1970: 3_000_000)
-    var state = RefreshState()
-    #expect(state.canAttempt(at: t0))
-
-    // Verrou : un seul renouvellement à la fois.
-    let begun1 = state.begin(at: t0)
-    #expect(begun1)
-    #expect(state.inProgress)
-    let again = state.begin(at: t0)
-    #expect(!again)
-
-    state.recordFailure(at: t0, policy: policy)
-    #expect(!state.inProgress)
-    #expect(!state.canAttempt(at: t0.addingTimeInterval(59)))
-    #expect(state.canAttempt(at: t0.addingTimeInterval(60)))
-    #expect(!state.isDefinitive(policy: policy))
-
-    let begun2 = state.begin(at: t0.addingTimeInterval(60))
-    #expect(begun2)
-    state.recordFailure(at: t0.addingTimeInterval(60), policy: policy)
-    #expect(state.nextAllowedAt == t0.addingTimeInterval(360))
-    #expect(!state.isDefinitive(policy: policy))
-
-    let begun3 = state.begin(at: t0.addingTimeInterval(360))
-    #expect(begun3)
-    state.recordFailure(at: t0.addingTimeInterval(360), policy: policy)
-    #expect(state.nextAllowedAt == t0.addingTimeInterval(1260))
-    #expect(state.isDefinitive(policy: policy))
-
-    // Un succès efface tout.
-    let begun4 = state.begin(at: t0.addingTimeInterval(1260))
-    #expect(begun4)
-    state.recordSuccess(at: t0.addingTimeInterval(1261))
-    #expect(state.consecutiveFailures == 0)
-    #expect(state.nextAllowedAt == nil)
-    #expect(!state.isDefinitive(policy: policy))
-
-    // 401 juste après un renouvellement réussi : définitif d'emblée.
-    state.recordRejectedAfterSuccess(at: t0.addingTimeInterval(1262), policy: policy)
-    #expect(state.isDefinitive(policy: policy))
-}
-
-@Test func reconnectOnlyForADeadLogin() {
-    #expect(ReconnectRule.shouldOffer(.loginRequired))
-    #expect(ReconnectRule.shouldOffer(.credentialsNotFound))
-    #expect(ReconnectRule.shouldOffer(.refreshFailed))
-    // Jeton expiré ou refusé : il se renouvelle seul.
-    #expect(!ReconnectRule.shouldOffer(.tokenExpired))
-    #expect(!ReconnectRule.shouldOffer(.unauthorized))
-    #expect(!ReconnectRule.shouldOffer(.rateLimited(retryAfter: nil)))
-    #expect(!ReconnectRule.shouldOffer(.keychainInteractionRequired))
-    #expect(!ReconnectRule.shouldOffer(.network("offline")))
-    #expect(!ReconnectRule.shouldOffer(nil))
-    // Le message d'expiration n'envoie plus l'utilisateur lancer claude.
-    #expect(!AccountError.tokenExpired.message.contains("lancer claude"))
-}
-
-@Test func loginOutcomeTellsRenewalFromLogin() {
-    let start = Date(timeIntervalSince1970: 3_000_000)
-    let valid = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(1800))
-    let expired = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(-60))
-    let dead = CredentialFacts(hasRefreshToken: false, expiresAt: start.addingTimeInterval(-60))
-    let fresh = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
-
-    // Nouveau compte ou login mort : une entrée avec refresh token est un login.
-    #expect(LoginOutcome.classify(before: .absent, after: fresh, startedAt: start) == .loggedIn)
-    #expect(LoginOutcome.classify(before: .known(dead), after: fresh, startedAt: start) == .loggedIn)
-    // Toujours sans refresh token : on attend.
-    #expect(LoginOutcome.classify(before: .known(dead), after: dead, startedAt: start) == .pending)
-    #expect(LoginOutcome.classify(before: .absent, after: nil, startedAt: start) == .pending)
-    // Jeton encore valide au lancement, renouvelé par claude : pas une reconnexion.
-    #expect(LoginOutcome.classify(before: .known(valid), after: fresh, startedAt: start) == .renewedOnly)
-    // Entrée réécrite sans avancer l'échéance : rien de nouveau.
-    #expect(LoginOutcome.classify(before: .known(valid), after: valid, startedAt: start) == .pending)
-    // Jeton expiré après un renouvellement délégué en échec : l'ancien refresh token est mort.
-    #expect(LoginOutcome.classify(before: .known(expired), after: fresh, startedAt: start) == .loggedIn)
-}
-
-@Test func delegatedRefreshEnvironmentStripsTokensAndTargetsTheAccount() {
-    let base = [
-        "PATH": "/usr/bin",
-        "HOME": "/Users/alice",
-        "ANTHROPIC_API_KEY": "x",
-        "ANTHROPIC_BASE_URL": "x",
-        "CLAUDE_CODE_OAUTH_TOKEN": "x",
-        "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/Users/alice/.claude-usage/autre",
-    ]
-    let managed = AccountConfig(name: "Pro", slug: "pro", dir: "/Users/alice/.claude-usage/pro", storage: .secureStorageDir)
-    let env = DelegatedRefreshCommand.environment(base: base, account: managed, path: "/opt/homebrew/bin:/usr/bin")
-    #expect(env["ANTHROPIC_API_KEY"] == nil)
-    #expect(env["ANTHROPIC_BASE_URL"] == nil)
-    #expect(env["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
-    #expect(env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == "/Users/alice/.claude-usage/pro")
-    #expect(env["DISABLE_AUTOUPDATER"] == "1")
-    #expect(env["PATH"] == "/opt/homebrew/bin:/usr/bin")
-    #expect(env["HOME"] == "/Users/alice")
-
-    let imported = AccountConfig(name: "Perso", slug: "perso", dir: "/Users/alice/.claude-perso", storage: .configDir)
-    let env2 = DelegatedRefreshCommand.environment(base: base, account: imported, path: nil)
-    #expect(env2["CLAUDE_CONFIG_DIR"] == "/Users/alice/.claude-perso")
-    #expect(env2["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == nil)
-    #expect(env2["PATH"] == "/usr/bin")
-
-    #expect(DelegatedRefreshCommand.arguments == [
-        "-p", "/usage", "--no-session-persistence", "--strict-mcp-config",
-        "--settings", #"{"disableAllHooks":true,"remoteControlAtStartup":false}"#,
-    ])
-}
-
-@Test func pollDelayWakesBeforeExpiryAndRespectsRefreshBackoff() {
-    let plan = PollPlan(interval: 300)
-    let policy = RefreshPolicy()
-    let now = Date(timeIntervalSince1970: 3_000_000)
-    var state = AccountPollState()
-    state.recordSuccess(UsageSnapshot(), at: now)
-    state.tokenHasRefresh = true
-    state.credentialsReadable = true
-
-    // Échéance lointaine : intervalle normal.
-    state.tokenExpiresAt = now.addingTimeInterval(3600)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 300)
-    // Échéance dans 6 min : relecture à expiresAt - 4 min, soit dans 2 min.
-    state.tokenExpiresAt = now.addingTimeInterval(360)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 120)
-    // Déjà dans la fenêtre : plancher de 5 s, pas de boucle serrée.
-    state.tokenExpiresAt = now.addingTimeInterval(60)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 5)
-    // Backoff de renouvellement en cours : on attend sa fin.
-    state.refresh.nextAllowedAt = now.addingTimeInterval(90)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 90)
-    // Sans refresh token : intervalle normal, aucun renouvellement à planifier.
-    state.tokenHasRefresh = false
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 300)
-    // Un backoff 429 garde la main.
-    state.tokenHasRefresh = true
-    state.recordFailure(.rateLimited(retryAfter: nil), at: now)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 60)
-}
-
-@Test func unreadableLoginBaselineIsNeverTakenForAMissingRefreshToken() {
-    let start = Date(timeIntervalSince1970: 3_000_000)
-    let fresh = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
-    // Lecture de départ en échec : ni « connecté » ni « renouvelé », seulement « mis à jour ».
-    #expect(LoginOutcome.classify(before: .unknown, after: fresh, startedAt: start) == .updated)
-    #expect(LoginOutcome.classify(before: .unknown, after: nil, startedAt: start) == .pending)
-    // Entrée absente confirmée : vrai login.
-    #expect(LoginOutcome.classify(before: .absent, after: fresh, startedAt: start) == .loggedIn)
-}
-
-@Test func loginWatchKeepsAChangeWhoseReadFailed() {
-    let start = Date(timeIntervalSince1970: 3_000_000)
-    let baselineDate = start.addingTimeInterval(-3600)
-    let written = start.addingTimeInterval(30)
-    let fresh = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
-    var watch = LoginWatch(baseline: .known(CredentialFacts(hasRefreshToken: false, expiresAt: nil)),
-                           startedAt: start, lastSeen: baselineDate)
-    // Entrée inchangée : rien à relire.
-    #expect(!watch.isNew(baselineDate))
-    #expect(watch.record(modifiedAt: baselineDate, read: .facts(fresh)) == .pending)
-    // Nouvelle écriture mais relecture en échec : la date n'est pas consommée.
-    #expect(watch.isNew(written))
-    #expect(watch.record(modifiedAt: written, read: .failed) == .pending)
-    #expect(watch.lastSeen == baselineDate)
-    #expect(watch.isNew(written))
-    // Relue au tour suivant (ou au contrôle de fin de processus) : le login est reconnu.
-    #expect(watch.record(modifiedAt: written, read: .facts(fresh)) == .loggedIn)
-    #expect(watch.lastSeen == written)
-    #expect(!watch.isNew(written))
-    // Une entrée confirmée absente consomme la date sans conclure.
-    var empty = LoginWatch(baseline: .absent, startedAt: start, lastSeen: nil)
-    #expect(empty.record(modifiedAt: written, read: .absent) == .pending)
-    #expect(!empty.isNew(written))
-}
-
-@Test func failedKeychainReadKeepsTheNormalErrorDelay() {
-    let plan = PollPlan(interval: 300)
-    let policy = RefreshPolicy()
-    let now = Date(timeIntervalSince1970: 3_000_000)
-    var state = AccountPollState()
-    state.tokenHasRefresh = true
-    state.tokenExpiresAt = now.addingTimeInterval(60)
-    state.credentialsReadable = true
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 5)
-    // Lecture en échec : faits en cache, pas de boucle à 5 s.
-    state.credentialsReadable = false
-    state.recordFailure(.keychainInteractionRequired, at: now)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 300)
-}
-
-@Test func pendingRenewalRetryAfter401IsScheduledAtNextAllowedAt() {
-    let plan = PollPlan(interval: 300)
-    let policy = RefreshPolicy()
-    let now = Date(timeIntervalSince1970: 3_000_000)
-    var state = AccountPollState()
-    state.tokenHasRefresh = true
-    state.credentialsReadable = true
-    state.tokenExpiresAt = now.addingTimeInterval(3600)
-    // 401, renouvellement en échec : nouvel essai dans 1 min, pas au réveil d'avant expiration.
-    let begun = state.refresh.begin(at: now)
-    #expect(begun)
-    state.refresh.recordFailure(at: now, policy: policy)
-    state.recordFailure(.unauthorized, at: now)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 60)
-    // Le 429 garde la priorité.
-    state.recordFailure(.rateLimited(retryAfter: nil), at: now)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 60 * 1)
-    state.recordFailure(.rateLimited(retryAfter: 600), at: now)
-    #expect(plan.nextDelay(after: state, now: now, refresh: policy) == 600)
-}
-
-// MARK: - Suites de relecture (lecture autorisée, fin du login)
-
-@Test func authorizedReadRequestedDuringAPollIsQueuedNotDropped() {
-    let a = UUID()
-    let b = UUID()
-    var gate = PollGate()
-    let g1 = gate.enter(a, allowUI: false)
-    #expect(g1)
-    // Lecture automatique concurrente : écartée, rien en attente.
-    let g2 = gate.enter(a, allowUI: false)
-    #expect(!g2)
-    #expect(gate.queuedAuthorized.isEmpty)
-    // « Autoriser l'accès » pendant la lecture : retenu.
-    let g3 = gate.enter(a, allowUI: true)
-    #expect(!g3)
-    #expect(gate.queuedAuthorized == [a])
-    // Un autre compte n'est pas bloqué.
-    let g4 = gate.enter(b, allowUI: false)
-    #expect(g4)
-    // Fin de la lecture : la lecture autorisée part aussitôt, la place reste prise.
-    let g5 = gate.leave(a)
-    #expect(g5)
-    #expect(gate.running.contains(a))
-    let g6 = gate.enter(a, allowUI: false)
-    #expect(!g6)
-    // Fin de la lecture autorisée : place libérée.
-    let g7 = gate.leave(a)
-    #expect(!g7)
-    #expect(!gate.running.contains(a))
-    let g8 = gate.enter(a, allowUI: false)
-    #expect(g8)
-    // Compte retiré : plus rien en attente.
-    let g9 = gate.enter(a, allowUI: true)
-    #expect(!g9)
-    gate.forget(a)
-    #expect(gate.queuedAuthorized.isEmpty)
-    #expect(!gate.running.contains(a))
-}
-
-@Test func newAccountIsRegisteredEvenWhenLoginOnlyRenewed() {
-    for outcome in [LoginOutcome.loggedIn, .updated, .renewedOnly] {
-        #expect(LoginCompletion.registersAccount(outcome: outcome, isNew: true))
-        #expect(!LoginCompletion.registersAccount(outcome: outcome, isNew: false))
-    }
-    #expect(!LoginCompletion.registersAccount(outcome: .pending, isNew: true))
-
-    // Compte retiré puis réajouté sous le même nom : le dossier réutilisé garde un jeton
-    // valide, la première écriture est un simple renouvellement, et le compte est enregistré.
-    let start = Date(timeIntervalSince1970: 3_000_000)
-    let reused = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(1800))
-    let renewed = CredentialFacts(hasRefreshToken: true, expiresAt: start.addingTimeInterval(8 * 3600))
-    var watch = LoginWatch(baseline: .known(reused), startedAt: start, lastSeen: start.addingTimeInterval(-60))
-    let outcome = watch.record(modifiedAt: start.addingTimeInterval(5), read: .facts(renewed))
-    #expect(outcome == .renewedOnly)
-    #expect(LoginCompletion.registersAccount(outcome: outcome, isNew: true))
 }
 
 // MARK: - Réglages (T6)

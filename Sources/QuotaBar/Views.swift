@@ -160,9 +160,7 @@ struct MenuContent: View {
             }
 
             VStack(alignment: .leading, spacing: Self.spacing) {
-                if let issue = model.activeSlotIssue {
-                    SlotIssueView(model: model, issue: issue)
-                }
+                OnePasswordBanner(model: model)
                 if let error = model.switchError ?? model.lastStoreError {
                     Text(error).font(.system(size: 11)).foregroundStyle(Palette.red)
                         .fixedSize(horizontal: false, vertical: true)
@@ -197,7 +195,7 @@ struct MenuContent: View {
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Aucun compte suivi").font(.system(size: 15, weight: .semibold))
-            Text("Ajoutez un compte par son e-mail : QuotaBar ouvre sa propre connexion Claude, séparée de vos sessions.")
+            Text("Ajoutez un compte par son e-mail : QuotaBar lit son jeton d'un an dans 1Password (Touch ID), sans jamais toucher au trousseau.")
                 .font(.system(size: 12)).foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -241,6 +239,11 @@ struct MenuContent: View {
         menu.addItem(ClosureMenuItem(model.settingsOpen ? "Masquer les réglages" : "Réglages…") { [model] in
             model.settingsOpen.toggle()
         })
+        if !model.isDemo {
+            menu.addItem(ClosureMenuItem("Recharger depuis 1Password (tous les comptes)") { [model] in
+                model.reloadAllFromOnePassword()
+            })
+        }
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("Importer un dossier existant…") { [model] in model.presentImport() })
         if !model.detected.isEmpty {
@@ -583,59 +586,34 @@ struct AccountCard: View {
                     AccountMenu.make(model: model, id: account.id).popUp(below: anchor)
                 }
             }
-            // Le compte réellement connecté vient d'un autre emplacement que le sien.
-            if let slug = model.activeSlug, slug != account.slug {
-                Text("via l'emplacement \(slug)")
-                    .font(.system(size: 11)).foregroundStyle(Palette.orange)
-                    .lineLimit(1).truncationMode(.middle)
-            }
         }
     }
 }
 
-/// Problème de l'emplacement de session actif, avec « Réparer » / « Connecter » (login de
-/// `claude` dans cet emplacement, fenêtre privée) et « Suivre ce compte » pour un compte non suivi.
-struct SlotIssueView: View {
+/// État de 1Password sous les comptes : lecture en cours (Touch ID attendu), ou échec clair
+/// (`op` absent, intégration désactivée, refus…) avec « Réessayer ».
+struct OnePasswordBanner: View {
     @ObservedObject var model: AccountsModel
-    let issue: SessionSlotIssue
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(issue.message, systemImage: "person.crop.circle.badge.exclamationmark")
-                .font(.system(size: 11)).foregroundStyle(Palette.orange)
-                .fixedSize(horizontal: false, vertical: true)
-            if issue.repairTitle != nil || issue.followEmail != nil {
-                HStack(spacing: 6) {
-                    if let title = issue.repairTitle {
-                        action(title, help: "Lance claude auth login dans l'emplacement « \(issue.slug) », lien ouvert "
-                               + "en fenêtre privée : connectez-vous avec \(issue.expectedEmail ?? "l'e-mail du compte").") {
-                            model.presentRepair(issue)
-                        }
-                    }
-                    if let email = issue.followEmail, !model.isDemo {
-                        action("Suivre ce compte", help: "Ajoute \(email) aux comptes suivis.") {
-                            model.presentFollow(email: email)
-                        }
-                    }
-                }
+        if model.isDemo {
+            EmptyView()
+        } else if model.onePasswordBusy {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Lecture 1Password… (Touch ID)").font(.system(size: 11)).foregroundStyle(Palette.muted)
+            }
+            .help("op lit les jetons d'un an par l'intégration de l'app 1Password ; ils restent en mémoire.")
+        } else if let failure = model.vault.failure {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "key.slash").foregroundStyle(Palette.orange).font(.system(size: 11))
+                Text(failure.message).font(.system(size: 11))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button("Réessayer") { model.reloadAllFromOnePassword() }
+                    .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
             }
         }
-    }
-
-    private func action(_ title: String, help: String, _ perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .frame(height: AccountRow.headerHeight)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Palette.orange.opacity(0.22)))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.white.opacity(0.12)))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Palette.text)
-        .help(help)
     }
 }
 
@@ -693,7 +671,7 @@ struct AccountRow: View {
                 .lineLimit(1).truncationMode(.tail)
                 .layoutPriority(1)
             if let plan = PlanText.make(state) { PlanBadge(text: plan) }
-            if state?.refresh.inProgress != true, state?.lastError != nil || model.connectionState(account.id) != .connected {
+            if state?.lastError != nil || model.tokenStatus(account) != .present {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Palette.orange)
             }
             Spacer(minLength: 8)
@@ -786,82 +764,53 @@ struct AccountDetails: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: BarTokens.windowSpacing) {
-            connectionRow
+            tokenRow
             if let snapshot = model.snapshot(for: account.id) {
-                if state?.snapshotSource == .yearToken {
-                    let viaVault = model.yearTokenFromOnePassword(account)
-                    Text(viaVault ? "Jeton 1Password, identité non vérifiée : détail par modèle indisponible"
-                                         : "Jeton d'un an, identité non vérifiée : détail par modèle indisponible")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                        .lineLimit(compact ? 1 : 2).truncationMode(.tail)
-                        .help(viaVault
-                              ? "Jeton d'un an importé de 1Password d'après le champ email de l'élément : il ne donne que "
-                                + "la session 5 h et la semaine, sans identité vérifiable."
-                              : "Le jeton d'un an ne donne que la session 5 h et la semaine, sans identité vérifiable.")
-                }
                 if snapshot.isEmpty {
                     Text("Aucun quota renvoyé par l'API pour ce forfait").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 }
                 ForEach(Array(BarList.bars(snapshot).enumerated()), id: \.offset) { _, row in
                     WindowBarView(bar: row, now: now, deltaVersusActive: delta(for: row.window))
                 }
-            } else if state?.lastError == nil, state?.refresh.inProgress != true, model.connectionState(account.id) == .connected {
+                Text("Jeton 1Password, session 5 h et semaine, sans détail par modèle")
+                    .font(.system(size: 10)).foregroundStyle(Palette.muted)
+                    .lineLimit(1).truncationMode(.tail)
+                    .help("Le jeton d'un an, associé au compte par le champ email de l'élément 1Password, ne donne "
+                          + "que la session 5 h et la semaine, sans identité vérifiable.")
+            } else if state?.lastError == nil, model.tokenStatus(account) == .present {
                 Text("Lecture en cours…").font(.system(size: 11)).foregroundStyle(Palette.muted)
             }
-            if let expiry = expiryText {
-                Text(expiry.text).font(.system(size: 10)).foregroundStyle(expiry.warn ? Palette.orange : Palette.muted)
-            }
-            // Pendant un renouvellement, état discret à la place de l'erreur : le dernier bon
-            // instantané reste affiché au-dessus.
-            if state?.refresh.inProgress == true {
-                refreshingRow
-            } else if let error = state?.lastError {
+            if let error = state?.lastError {
                 if compact { compactErrorRow(error) } else { errorRow(error) }
             }
         }
     }
 
-    /// « Connecter » / « Reconnecter » quand la connexion privée manque ou est morte.
+    /// Jeton absent, invalide ou 1Password indisponible : la raison, et « Recharger » quand une
+    /// relecture peut aider.
     @ViewBuilder
-    private var connectionRow: some View {
-        let connection = model.connectionState(account.id)
-        if let message = connection.message, let title = connection.buttonTitle {
+    private var tokenRow: some View {
+        let status = model.tokenStatus(account)
+        if let message = status.message {
             HStack(spacing: 6) {
-                Image(systemName: "person.crop.circle.badge.exclamationmark").foregroundStyle(Palette.orange).font(.system(size: 11))
+                Image(systemName: "key").foregroundStyle(Palette.orange).font(.system(size: 11))
                 Text(message).font(.system(size: 11)).lineLimit(compact ? 1 : 2).truncationMode(.tail)
                 Spacer(minLength: 4)
-                Button(title) { model.presentConnect(account.id) }
-                    .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
+                if Self.offersReload(status), !model.onePasswordBusy {
+                    Button("Recharger") { model.reloadFromOnePassword(account.id) }
+                        .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
+                        .help("Recharger depuis 1Password")
+                }
             }
             .help(message)
         }
     }
 
-    /// Fin de la connexion privée, avec avertissement 7 jours avant.
-    private var expiryText: (text: String, warn: Bool)? {
-        guard model.connectionState(account.id) == .connected else { return nil }
-        switch LoginExpiry.evaluate(state?.loginExpiresAt, now: now) {
-        case .unknown: return nil
-        case .ok(let date): return ("Connexion privée jusqu'au \(Self.day(date))", false)
-        case .soon(let date): return ("Connexion privée jusqu'au \(Self.day(date)) : reconnecter bientôt", true)
-        case .expired: return ("Connexion privée expirée : reconnecter", true)
+    static func offersReload(_ status: AccountTokenStatus) -> Bool {
+        switch status {
+        case .missing, .invalid, .unavailable: return true
+        case .noEmail, .reading, .present: return false
         }
-    }
-
-    private static func day(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "fr_FR")
-        formatter.dateFormat = "d MMMM yyyy"
-        return formatter.string(from: date)
-    }
-
-    private var refreshingRow: some View {
-        HStack(spacing: 6) {
-            ProgressView().controlSize(.mini)
-            Text("Renouvellement du jeton…").font(.system(size: 11)).foregroundStyle(Palette.muted)
-        }
-        .frame(height: 16)
-        .help("claude renouvelle le jeton privé de ce compte en arrière-plan, sans navigateur")
     }
 
     /// Erreur sur une seule ligne tronquée, le détail en infobulle.
@@ -880,19 +829,14 @@ struct AccountDetails: View {
         .help(detail)
     }
 
-    /// « Reconnecter » seulement pour un login vraiment mort (`ReconnectRule`) : un jeton
-    /// expiré ou refusé se renouvelle seul.
+    /// Jeton refusé : « Recharger » relit ce compte dans 1Password.
     @ViewBuilder
     private func action(for error: AccountError) -> some View {
-        switch error {
-        case _ where ReconnectRule.shouldOffer(error) && model.connectionState(account.id) == .connected:
-            Button("Reconnecter") { model.presentConnect(account.id) }
+        if case .unauthorized = error, !model.isDemo, !model.onePasswordBusy {
+            Button("Recharger") { model.reloadFromOnePassword(account.id) }
                 .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
-        case .keychainInteractionRequired, .keychainDenied:
-            Button("Autoriser l'accès") { model.authorizeKeychain(for: account.id) }
-                .buttonStyle(.borderless).font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accent)
-                .help("Repli : /usr/bin/security a échoué ; ouvre l'invite système du trousseau")
-        default:
+                .help("Recharger depuis 1Password")
+        } else {
             EmptyView()
         }
     }
@@ -954,13 +898,11 @@ enum PlanText {
 enum AccountMenu {
     static func make(model: AccountsModel, id: UUID) -> NSMenu {
         let menu = NSMenu()
-        let connection = model.connectionState(id)
-        menu.addItem(ClosureMenuItem(connection == .needsConnect ? "Connecter…" : "Reconnecter…") { model.presentConnect(id) })
-        menu.addItem(ClosureMenuItem("Modifier l'e-mail…") { model.presentEditEmail(id) })
-        if model.accounts.first(where: { $0.id == id })?.email != nil, !model.isDemo, model.hasServiceAccount {
-            // Un passage déjà en cours n'est pas doublé : celui-ci attend son tour.
-            menu.addItem(ClosureMenuItem("Importer depuis 1Password") { model.importFromOnePassword([id]) })
+        if model.accounts.first(where: { $0.id == id })?.email != nil, !model.isDemo {
+            // Une lecture déjà en cours n'est pas doublée : la demande est regroupée.
+            menu.addItem(ClosureMenuItem("Recharger depuis 1Password") { model.reloadFromOnePassword(id) })
         }
+        menu.addItem(ClosureMenuItem("Modifier l'e-mail…") { model.presentEditEmail(id) })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("Retirer…") { model.presentRemove(id) })
         return menu

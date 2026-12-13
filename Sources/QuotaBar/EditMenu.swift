@@ -30,13 +30,5 @@ enum EditMenu {
 
         NSApp.mainMenu = main
     }
-
-    /// Contenu du presse-papiers nettoyé pour un jeton : tout blanc ou retour est retiré. Jamais
-    /// journalisé ni affiché ; `nil` si le presse-papiers ne contient pas de texte.
-    static func pasteboardToken() -> String? {
-        guard let raw = NSPasteboard.general.string(forType: .string) else { return nil }
-        let cleaned = String(raw.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
-        return cleaned.isEmpty ? nil : cleaned
-    }
 }
 #endif

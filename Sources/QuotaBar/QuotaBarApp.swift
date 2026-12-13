@@ -9,6 +9,9 @@ import AppKit
 @main
 enum QuotaBarApp {
     static func main() {
+        // Une écriture dans le tube d'un processus fils déjà fermé (`op`) échoue en EPIPE au lieu
+        // de tuer l'app.
+        signal(SIGPIPE, SIG_IGN)
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             let delegate = AppDelegate()

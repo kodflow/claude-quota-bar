@@ -1,24 +1,23 @@
 import Foundation
 
-/// Règle qui donne le nom de l'entrée trousseau d'un compte.
+/// Nature du dossier de session d'un compte (bascule de `super-claude` seulement : l'app ne lit
+/// jamais les identifiants qu'il contient).
 public enum StorageRule: String, Sendable, Codable, Equatable, Hashable {
-    /// Compte créé par l'app : identifiants dans `~/.claude-usage/<slug>`, passé à `claude` par
-    /// `CLAUDE_SECURESTORAGE_CONFIG_DIR` ; réglages et historique restent dans `~/.claude`.
+    /// Dossier `~/.claude-usage/<slug>` que `super-claude` vise par le fichier `active`.
     case secureStorageDir
     /// Dossier importé (`~/.claude`, `~/.claude-*`), utilisé comme `CLAUDE_CONFIG_DIR`.
     case configDir
 }
 
-/// Un compte suivi : un e-mail, un nom, un slug, le dossier de session et sa règle de nommage
-/// trousseau. L'usage se lit dans l'emplacement privé de l'app (`PrivateSlot`), jamais dans le
-/// dossier de session ; celui-ci ne sert qu'à la bascule et au contrôle du compte actif.
+/// Un compte suivi : un e-mail, un nom, un slug et le dossier de session. L'usage se lit avec le
+/// jeton d'un an que 1Password associe à l'e-mail ; le dossier ne sert qu'à la bascule.
 public struct AccountConfig: Sendable, Equatable, Codable, Identifiable, Hashable {
     public var id: UUID
     public var name: String
     public var slug: String
     public var dir: String
     public var storage: StorageRule
-    /// E-mail du compte Claude, vérifié par le profil après chaque login privé.
+    /// E-mail du compte Claude : il associe le compte à son élément 1Password.
     public var email: String?
 
     public init(id: UUID = UUID(), name: String, slug: String, dir: String, storage: StorageRule, email: String? = nil) {
@@ -36,24 +35,9 @@ public struct AccountConfig: Sendable, Equatable, Codable, Identifiable, Hashabl
         return name
     }
 
-    /// Dossier de l'emplacement privé de ce compte.
-    public func privateSlotDir(appSupport: String) -> String {
-        PrivateSlot.dir(for: id, appSupport: appSupport)
-    }
-
-    /// Services trousseau candidats, dans l'ordre de préférence.
-    public func keychainServices(home: String) -> [String] {
-        switch storage {
-        case .secureStorageDir:
-            return [KeychainNaming.service(forSecureStorageDir: dir)]
-        case .configDir:
-            return KeychainNaming.candidateServices(forConfigDir: dir, home: home)
-        }
-    }
-
-    /// Variable d'environnement à passer à `claude` pour viser ce compte.
-    public var environmentKey: String {
-        storage == .secureStorageDir ? "CLAUDE_SECURESTORAGE_CONFIG_DIR" : "CLAUDE_CONFIG_DIR"
+    /// Vrai pour le dossier importé `~/.claude` : celui de `super-claude` sans compte actif choisi.
+    public func isDefaultConfigDir(home: String) -> Bool {
+        storage == .configDir && ConfigPath.normalize(dir, home: home) == ConfigPath.normalize("~/.claude", home: home)
     }
 
     /// Vrai si le compte peut devenir le compte actif via `~/.claude-usage/active`.
@@ -84,8 +68,7 @@ public struct AccountConfig: Sendable, Equatable, Codable, Identifiable, Hashabl
         self.name = name
         slug = try c.decodeIfPresent(String.self, forKey: .slug) ?? Slug.make(name)
         storage = try c.decodeIfPresent(StorageRule.self, forKey: .storage) ?? .configDir
-        // Migration (v2 → v3) : un nom qui est une adresse devient l'e-mail du compte. Le compte
-        // démarre sans emplacement privé, donc en « Connecter ».
+        // Migration (v2 → v3) : un nom qui est une adresse devient l'e-mail du compte.
         let stored = try c.decodeIfPresent(String.self, forKey: .email)
         if let stored, !stored.isEmpty {
             email = stored
@@ -219,34 +202,30 @@ public struct ActiveAccountFile: Sendable {
 
 /// Choix du compte actif parmi les comptes suivis.
 public enum ActiveAccountResolver {
-    /// Le slug du fichier s'il désigne un compte suivi ; sinon le compte qui lit l'entrée de
-    /// `super-claude` par défaut (`CLAUDE_CONFIG_DIR=~/.claude`).
+    /// Le slug du fichier s'il désigne un compte suivi ; sans fichier, le compte importé
+    /// `~/.claude` (entrée par défaut de `super-claude`).
     public static func resolve(accounts: [AccountConfig], activeSlug: String?, home: String) -> AccountConfig? {
         if let activeSlug, let match = accounts.first(where: { $0.slug == activeSlug }) {
             return match
         }
         if activeSlug != nil { return nil }
-        let service = KeychainNaming.defaultActiveService(home: home)
-        return accounts.first { $0.keychainServices(home: home).contains(service) }
+        return accounts.first { $0.isDefaultConfigDir(home: home) }
     }
+}
 
-    /// Comme `resolve`, mais l'identité réellement connectée dans l'emplacement actif (e-mail de
-    /// `identity.json`) prime : si elle correspond, sans casse, à un autre compte suivi, c'est ce
-    /// compte qui est actif. Sans e-mail ou avec un e-mail inconnu : résolution par slug.
-    public static func resolve(accounts: [AccountConfig], activeSlug: String?, activeIdentityEmail: String?, home: String) -> AccountConfig? {
-        if let wanted = activeIdentityEmail?.trimmingCharacters(in: .whitespaces).lowercased(), !wanted.isEmpty,
-           let match = accounts.first(where: { $0.email?.trimmingCharacters(in: .whitespaces).lowercased() == wanted }) {
-            return match
+/// Chemins de dossiers de configuration.
+public enum ConfigPath {
+    /// Chemin absolu normalisé : tilde développé, `.`/`..` résolus, sans barre finale, en NFC.
+    public static func normalize(_ path: String, home: String) -> String {
+        var expanded = path
+        if expanded == "~" {
+            expanded = home
+        } else if expanded.hasPrefix("~/") {
+            expanded = home + String(expanded.dropFirst(1))
         }
-        return resolve(accounts: accounts, activeSlug: activeSlug, home: home)
-    }
-
-    /// E-mail écrit dans `<usageRoot>/<slug>/identity.json`, nil si absent ou illisible.
-    public static func identityEmail(usageRoot: String, slug: String?) -> String? {
-        guard let slug else { return nil }
-        let path = ((usageRoot as NSString).appendingPathComponent(slug) as NSString).appendingPathComponent(IdentityRecord.fileName)
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        return (try? IdentityRecord.decode(data))?.email
+        var standardized = (expanded as NSString).standardizingPath
+        while standardized.count > 1, standardized.hasSuffix("/") { standardized.removeLast() }
+        return standardized.precomposedStringWithCanonicalMapping
     }
 }
 
@@ -263,6 +242,13 @@ public enum ConfigDirDiscovery {
                 return fileManager.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
             }
             .sorted()
+    }
+
+    /// Candidats pas encore importés : la comparaison se fait sur les chemins normalisés (comme la
+    /// garde de l'import), le chemin d'origine est rendu pour l'affichage.
+    public static func untracked(candidates: [String], trackedDirs: [String], home: String) -> [String] {
+        let tracked = Set(trackedDirs.map { ConfigPath.normalize($0, home: home) })
+        return candidates.filter { !tracked.contains(ConfigPath.normalize($0, home: home)) }
     }
 
     /// Libellé par défaut proposé pour un dossier : `~/.claude` → « claude », `~/.claude-pro` → « pro ».
