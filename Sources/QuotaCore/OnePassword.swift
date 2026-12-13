@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Jetons d'un an lus dans 1Password par la CLI `op`, SEULE source de secrets de l'app.
 ///
@@ -47,10 +52,11 @@ public enum OnePassword {
         "OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_HOST", "OP_CONNECT_TOKEN", "OP_BIOMETRIC_UNLOCK_ENABLED",
     ]
 
-    /// Environnement d'`op` : celui de l'app, sans les variables ci-dessus ni `OP_SESSION_*`.
+    /// Environnement d'`op` : celui de l'app, sans les variables ci-dessus, ni `OP_SESSION` ni
+    /// `OP_SESSION_*` (jetons de connexion manuelle).
     /// `OP_ACCOUNT` est gardé : il choisit le compte 1Password quand il y en a plusieurs.
     public static func environment(base: [String: String], path: String?) -> [String: String] {
-        var environment = base.filter { key, _ in !key.hasPrefix("OP_SESSION_") && !strippedVariables.contains(key) }
+        var environment = base.filter { key, _ in !key.hasPrefix("OP_SESSION") && !strippedVariables.contains(key) }
         if let path { environment["PATH"] = path }
         return environment
     }
@@ -134,19 +140,41 @@ public enum OnePasswordParser {
             if let array = json as? [Any] { return array.compactMap { $0 as? [String: Any] } }
             return []
         }
-        return topLevelChunks(data).compactMap { chunk in
+        return topLevelChunks(data).chunks.compactMap { chunk in
             (try? JSONSerialization.jsonObject(with: chunk)) as? [String: Any]
         }
     }
 
+    /// Comme `objects`, mais nil pour une sortie non vide dont rien n'a pu être lu : une sortie
+    /// illisible ne doit jamais passer pour « aucun élément ».
+    public static func readableObjects(_ data: Data) -> [[String: Any]]? {
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return [] }
+        if let json = try? JSONSerialization.jsonObject(with: data) {
+            if let object = json as? [String: Any] { return [object] }
+            if let array = json as? [Any] {
+                let objects = array.compactMap { $0 as? [String: Any] }
+                return objects.count == array.count ? objects : nil
+            }
+            return nil
+        }
+        let (chunks, stray) = topLevelChunks(data)
+        guard !stray else { return nil }
+        let objects = chunks.compactMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        return !objects.isEmpty && objects.count == chunks.count ? objects : nil
+    }
+
     /// Découpe une suite d'objets JSON `{…}{…}` en morceaux, chaînes et échappements compris.
-    static func topLevelChunks(_ data: Data) -> [Data] {
+    /// `stray` : du texte hors de tout objet, ou un objet jamais refermé.
+    static func topLevelChunks(_ data: Data) -> (chunks: [Data], stray: Bool) {
         let bytes = [UInt8](data)
         var chunks: [Data] = []
         var depth = 0
         var start: Int?
         var inString = false
         var escaped = false
+        var stray = false
+        let blanks: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
         for (index, byte) in bytes.enumerated() {
             if inString {
                 if escaped {
@@ -160,22 +188,26 @@ public enum OnePasswordParser {
             }
             switch byte {
             case UInt8(ascii: "\""):
+                if depth == 0 { stray = true }
                 inString = true
             case UInt8(ascii: "{"):
                 if depth == 0 { start = index }
                 depth += 1
             case UInt8(ascii: "}"):
-                guard depth > 0 else { continue }
+                guard depth > 0 else {
+                    stray = true
+                    continue
+                }
                 depth -= 1
                 if depth == 0, let begin = start {
                     chunks.append(Data(bytes[begin...index]))
                     start = nil
                 }
             default:
-                break
+                if depth == 0, !blanks.contains(byte) { stray = true }
             }
         }
-        return chunks
+        return (chunks, stray || depth != 0)
     }
 
     /// Élément décrit par un objet d'`op item list` ou d'`op item get` : retenu s'il porte le
@@ -299,6 +331,16 @@ private final class RunningProcess: @unchecked Sendable {
         return cancelled
     }
 
+    /// SIGPIPE neutralisé pour une écriture dans un tube : par descripteur sous macOS, pour le
+    /// processus ailleurs (Linux n'a pas d'option par descripteur pour un tube).
+    static func suppressBrokenPipeSignal(_ descriptor: Int32) {
+        #if canImport(Darwin)
+        _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
+        #else
+        _ = signal(SIGPIPE, SIG_IGN)
+        #endif
+    }
+
     func runBlocking(executable: String, arguments: [String], input: Data?, environment: [String: String]?,
                      timeout: TimeInterval, grace: TimeInterval) -> CommandOutcome {
         let process = Process()
@@ -341,8 +383,11 @@ private final class RunningProcess: @unchecked Sendable {
             }
         }
         if let input {
+            let handle = stdin.fileHandleForWriting
+            // Un processus qui a déjà fermé son entrée ferait recevoir SIGPIPE à l'app, qui en
+            // mourrait : l'écriture doit échouer en EPIPE et l'issue de la commande remonter.
+            Self.suppressBrokenPipeSignal(handle.fileDescriptor)
             DispatchQueue.global(qos: .utility).async {
-                let handle = stdin.fileHandleForWriting
                 try? handle.write(contentsOf: input)
                 try? handle.close()
             }
@@ -517,7 +562,10 @@ public struct OnePasswordReader<Runner: CommandRunner>: Sendable {
         let wanted = items.filter { OnePassword.isValidID($0.id) }
         guard !wanted.isEmpty else { return .success(OnePasswordScan()) }
         switch await run(OnePassword.itemGetArguments, input: OnePassword.itemGetInput(wanted)) {
-        case .success(let data): return .success(OnePasswordScan.make(objects: OnePasswordParser.objects(data)))
+        case .success(let data):
+            // Sortie illisible : échec, jamais un résultat vide qui effacerait les jetons en mémoire.
+            guard let objects = OnePasswordParser.readableObjects(data) else { return .failure(.failed) }
+            return .success(OnePasswordScan.make(objects: objects))
         case .failure(let reason): return .failure(reason)
         }
     }

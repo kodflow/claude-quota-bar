@@ -56,13 +56,11 @@ public struct TokenVault: Sendable, Equatable {
         return .readItems(wanted)
     }
 
-    /// Relecture par élément : un e-mail que l'élément ne donne plus (élément supprimé, e-mail
-    /// changé) demande une lecture complète.
+    /// Relecture par élément : un e-mail pour lequel l'élément connu ne donne plus de jeton
+    /// valable (élément supprimé, e-mail changé, jeton effacé) demande une lecture complète, qui
+    /// peut trouver un autre élément valable pour cet e-mail.
     public static func needsFullRead(after scan: OnePasswordScan, emails: Set<String>) -> Bool {
-        emails.contains { email in
-            let key = EmailIdentity.normalize(email)
-            return scan.tokens[key] == nil && !scan.invalid.contains(key)
-        }
+        emails.contains { scan.tokens[EmailIdentity.normalize($0)] == nil }
     }
 
     /// E-mails qui ont un jeton dans 1Password sans être suivis : à proposer, jamais ajoutés seuls.
@@ -115,6 +113,16 @@ public enum AccountTokenStatus: Sendable, Equatable {
 public enum ReloadScope: Sendable, Equatable {
     case all
     case emails(Set<String>)
+
+    /// Vrai si la relecture couvre cet e-mail : une lecture réussie clôt alors l'épisode 401 du
+    /// compte, même si le jeton n'a pas changé.
+    public func includes(_ email: String?) -> Bool {
+        guard let email else { return false }
+        switch self {
+        case .all: return true
+        case .emails(let emails): return emails.contains(EmailIdentity.normalize(email))
+        }
+    }
 
     public static func account(_ email: String) -> ReloadScope { .emails([EmailIdentity.normalize(email)]) }
 

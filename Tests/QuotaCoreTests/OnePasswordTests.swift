@@ -136,11 +136,12 @@ private func inputIDs(_ data: Data?) -> [String] {
 
 @Test func opEnvironmentUsesTheAppIntegrationOnly() {
     let base = ["HOME": "/Users/x", "OP_SERVICE_ACCOUNT_TOKEN": "ops_fictif", "OP_CONNECT_HOST": "h", "OP_CONNECT_TOKEN": "t",
-                "OP_SESSION_abc": "s", "OP_BIOMETRIC_UNLOCK_ENABLED": "false", "OP_ACCOUNT": "my.1password.com"]
+                "OP_SESSION_abc": "s", "OP_SESSION": "manuel", "OP_BIOMETRIC_UNLOCK_ENABLED": "false", "OP_ACCOUNT": "my.1password.com"]
     let environment = OnePassword.environment(base: base, path: "/a:/b")
     #expect(environment["OP_SERVICE_ACCOUNT_TOKEN"] == nil)
     #expect(environment["OP_CONNECT_HOST"] == nil && environment["OP_CONNECT_TOKEN"] == nil)
     #expect(environment["OP_SESSION_abc"] == nil)
+    #expect(environment["OP_SESSION"] == nil)
     #expect(environment["OP_BIOMETRIC_UNLOCK_ENABLED"] == nil)
     #expect(environment["OP_ACCOUNT"] == "my.1password.com")
     #expect(environment["HOME"] == "/Users/x")
@@ -344,7 +345,8 @@ private let tokenB = YearTokenSecret(otherToken)!
     #expect(vault.plan(for: .all) == .readAll)
     #expect(TokenVault.needsFullRead(after: OnePasswordScan(), emails: ["a@example.com"]))
     #expect(!TokenVault.needsFullRead(after: OnePasswordScan(tokens: ["a@example.com": tokenA]), emails: ["a@example.com"]))
-    #expect(!TokenVault.needsFullRead(after: OnePasswordScan(invalid: ["a@example.com"]), emails: ["a@example.com"]))
+    // Élément connu devenu invalide : un autre élément peut encore avoir un jeton valable.
+    #expect(TokenVault.needsFullRead(after: OnePasswordScan(invalid: ["a@example.com"]), emails: ["a@example.com"]))
 }
 
 @Test func untrackedEmailsAreOfferedNeverAdded() {
@@ -376,6 +378,27 @@ private let tokenB = YearTokenSecret(otherToken)!
     #expect(request(.all) == nil)
     #expect(finish() == .all)
     #expect(finish() == nil)
+}
+
+@Test func reloadScopeTellsWhichAccountsItCovers() {
+    #expect(ReloadScope.all.includes("x@example.com"))
+    #expect(ReloadScope.account("a@example.com").includes(" A@Example.com"))
+    #expect(!ReloadScope.account("a@example.com").includes("b@example.com"))
+    #expect(!ReloadScope.all.includes(nil))
+}
+
+@Test func unreadableItemGetOutputIsAFailureNotAnEmptyScan() async {
+    #expect(OnePasswordParser.readableObjects(Data("  \n".utf8))?.isEmpty == true)
+    #expect(OnePasswordParser.readableObjects(Data("[]".utf8))?.isEmpty == true)
+    #expect(OnePasswordParser.readableObjects(Data("oops".utf8)) == nil)
+    #expect(OnePasswordParser.readableObjects(Data("[1,2]".utf8)) == nil)
+    #expect(OnePasswordParser.readableObjects(Data(#"{"id":"a"} garbage {"#.utf8)) == nil)
+    #expect(OnePasswordParser.readableObjects(Data("{\"id\":\"a\"}\n{\"id\":\"b\"}".utf8))?.count == 2)
+    let garbled = FakeRunner { args, _ in args[1] == "list" ? ok(listJSON) : ok("<html>oops</html>") }
+    #expect(await reader(garbled).readAll() == .failure(.failed))
+    // Une sortie vide reste un succès : des jetons retirés de 1Password doivent disparaître.
+    let empty = FakeRunner { args, _ in args[1] == "list" ? ok(listJSON) : ok("") }
+    #expect(await reader(empty).readAll() == .success(OnePasswordScan()))
 }
 
 @Test func reloadScopeMergeAndCover() {
@@ -418,6 +441,15 @@ private let tokenB = YearTokenSecret(otherToken)!
     let outcome = await ProcessCommandRunner().run(executable: "/bin/cat", arguments: [], input: Data(#"[{"id":"a"}]"#.utf8),
                                                    environment: nil, timeout: 10)
     #expect(outcome == .exited(status: 0, stdout: Data(#"[{"id":"a"}]"#.utf8), stderr: Data()))
+}
+
+@Test func processRunnerSurvivesAChildThatClosedItsInput() async {
+    // 4 Mo : l'écriture continue après la fin du fils, qui n'a jamais lu son entrée. Sans
+    // protection contre SIGPIPE, ce test tuerait le processus de test.
+    let big = Data(repeating: 0x41, count: 4 * 1024 * 1024)
+    let outcome = await ProcessCommandRunner().run(executable: "/bin/sh", arguments: ["-c", "exec 0<&-; exit 0"], input: big,
+                                                   environment: nil, timeout: 10)
+    #expect(outcome == .exited(status: 0, stdout: Data(), stderr: Data()))
 }
 
 @Test func processRunnerTerminatesAfterTimeout() async {

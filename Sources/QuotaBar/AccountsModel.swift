@@ -32,6 +32,9 @@ final class AccountsModel: ObservableObject {
     private let probeClient = InferenceProbeClient()
     /// Lectures de quota en cours : une seule à la fois par compte.
     private var inFlight: Set<UUID> = []
+    /// Lecture immédiate demandée pendant une lecture en cours (nouveau jeton) : elle part dès
+    /// que la place se libère, au lieu d'attendre le délai ordinaire.
+    private var pendingImmediate: Set<UUID> = []
     let home: String
     let usageRoot: String
     let isDemo: Bool
@@ -429,7 +432,9 @@ final class AccountsModel: ObservableObject {
                 if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
                 guard !Task.isCancelled, let self else { return }
                 await self.poll(id)
-                guard self.accounts.contains(where: { $0.id == id }) else { return }
+                // Boucle remplacée pendant la lecture : son échéance ne doit pas écraser celle
+                // de la nouvelle boucle.
+                guard !Task.isCancelled, self.accounts.contains(where: { $0.id == id }) else { return }
                 let state = self.states[id] ?? AccountPollState()
                 delay = self.plan.nextDelay(after: state)
                 // Décalage au premier tour seulement.
@@ -446,16 +451,30 @@ final class AccountsModel: ObservableObject {
     /// en-têtes d'un `POST /v1/messages` minimal, au plus une fois toutes les 15 min. Sans jeton,
     /// rien n'est lu (l'état « sans jeton (1Password) » s'affiche). Un 401 relit ce seul compte
     /// dans 1Password, une fois jusqu'à la prochaine lecture réussie.
-    private func poll(_ id: UUID) async {
+    /// `immediate` : lecture demandée par `pollNow` ; si une lecture est déjà en cours, elle est
+    /// gardée en attente et rejouée dès la fin de celle-ci.
+    private func poll(_ id: UUID, immediate: Bool = false) async {
         guard let account = accounts.first(where: { $0.id == id }), let email = account.email,
-              let token = vault.token(for: email), !inFlight.contains(id) else { return }
+              let token = vault.token(for: email) else { return }
+        guard !inFlight.contains(id) else {
+            if immediate { pendingImmediate.insert(id) }
+            return
+        }
         let now = Date()
         guard fallbackThrottle.canProbe(id, now: now) else { return }
         fallbackThrottle.record(id, at: now)
         inFlight.insert(id)
-        defer { inFlight.remove(id) }
+        defer {
+            inFlight.remove(id)
+            if pendingImmediate.remove(id) != nil { pollNow(id) }
+        }
         var state = states[id] ?? AccountPollState()
-        switch await probeClient.fetch(token: token.value) {
+        let result = await probeClient.fetch(token: token.value)
+        // Pendant la requête : compte retiré, e-mail changé ou jeton remplacé. Le résultat ne
+        // vaut plus rien, ni instantané ni relecture 401.
+        guard let current = accounts.first(where: { $0.id == id }), EmailIdentity.same(current.email, email),
+              vault.token(for: email) == token else { return }
+        switch result {
         case .success(let snapshot):
             unauthorizedGuard.reset(id)
             state.recordSuccess(snapshot, at: Date(), boundTo: email, source: .yearToken)
@@ -484,7 +503,7 @@ final class AccountsModel: ObservableObject {
     func pollNow(_ id: UUID) {
         fallbackThrottle.reset(id)
         Task {
-            await poll(id)
+            await poll(id, immediate: true)
             if let index = accounts.firstIndex(where: { $0.id == id }) {
                 let delay = states[id].map { plan.nextDelay(after: $0) } ?? plan.interval
                 states[id, default: AccountPollState()].nextAttemptAt = Date().addingTimeInterval(delay)
@@ -623,6 +642,11 @@ final class AccountsModel: ObservableObject {
             } else {
                 vault.applyAll(scan)
             }
+            // Lecture réussie : l'épisode 401 des comptes relus est clos, jeton changé ou non. Un
+            // prochain 401 pourra relire un jeton remplacé entre-temps dans 1Password.
+            for account in accounts where scope.includes(account.email) {
+                unauthorizedGuard.reset(account.id)
+            }
         case .failure(let reason):
             vault.recordFailure(reason)
         }
@@ -664,6 +688,10 @@ final class AccountsModel: ObservableObject {
     /// `op` sans aucun secret dans son environnement : il passe par l'intégration de l'app
     /// 1Password. Emplacements habituels, sinon PATH du shell de login. nil si `op` est introuvable.
     private func makeReader() async -> OnePasswordReader<ProcessCommandRunner>? {
+        // `op` déplacé ou désinstallé pendant que l'app tourne : nouvelle recherche.
+        if let cached = opLocation, !FileManager.default.isExecutableFile(atPath: cached.executable) {
+            opLocation = nil
+        }
         if opLocation == nil {
             let isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
             if let executable = OnePassword.locate(loginPath: nil, isExecutable: isExecutable) {
@@ -776,8 +804,9 @@ final class AccountsModel: ObservableObject {
     /// Dossiers `~/.claude*` présents et pas encore importés (aucun identifiant n'est lu).
     func refreshDetected() {
         guard !isDemo else { return }
-        let tracked = Set(accounts.filter { $0.storage == .configDir }.map { ConfigPath.normalize($0.dir, home: home) })
-        detected = ConfigDirDiscovery.candidates(home: home).filter { !tracked.contains($0) }
+        detected = ConfigDirDiscovery.untracked(candidates: ConfigDirDiscovery.candidates(home: home),
+                                                trackedDirs: accounts.filter { $0.storage == .configDir }.map(\.dir),
+                                                home: home)
     }
 
     private func persist() {

@@ -244,6 +244,13 @@ public enum ConfigDirDiscovery {
             .sorted()
     }
 
+    /// Candidats pas encore importés : la comparaison se fait sur les chemins normalisés (comme la
+    /// garde de l'import), le chemin d'origine est rendu pour l'affichage.
+    public static func untracked(candidates: [String], trackedDirs: [String], home: String) -> [String] {
+        let tracked = Set(trackedDirs.map { ConfigPath.normalize($0, home: home) })
+        return candidates.filter { !tracked.contains(ConfigPath.normalize($0, home: home)) }
+    }
+
     /// Libellé par défaut proposé pour un dossier : `~/.claude` → « claude », `~/.claude-pro` → « pro ».
     public static func defaultLabel(for path: String) -> String {
         let name = (path as NSString).lastPathComponent

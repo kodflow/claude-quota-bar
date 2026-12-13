@@ -85,15 +85,35 @@ struct SettingsSection: View {
                     Text(failure.message).font(.system(size: 11)).foregroundStyle(Palette.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                ForEach(model.untrackedOnePasswordEmails, id: \.self) { email in
-                    HStack(spacing: 6) {
-                        Text("Non suivi : \(email)").font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 4)
-                        Button("Ajouter ce compte") { model.addAccount(email: email) }
-                            .buttonStyle(.borderless).font(.system(size: 11)).foregroundStyle(Palette.accent)
-                    }
-                }
+                untrackedList(model.untrackedOnePasswordEmails)
             }
+        }
+    }
+
+    /// Hauteur d'une ligne « Non suivi » et nombre de lignes affichées avant défilement.
+    private static let untrackedRowHeight: CGFloat = 20
+    private static let untrackedVisibleRows = 5
+
+    /// E-mails non suivis : à leur hauteur naturelle s'ils sont peu nombreux, sinon dans une zone
+    /// bornée qui défile, pour que chaque « Ajouter ce compte » reste atteignable.
+    @ViewBuilder
+    private func untrackedList(_ emails: [String]) -> some View {
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            ForEach(emails, id: \.self) { email in
+                HStack(spacing: 6) {
+                    Text("Non suivi : \(email)").font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Button("Ajouter ce compte") { model.addAccount(email: email) }
+                        .buttonStyle(.borderless).font(.system(size: 11)).foregroundStyle(Palette.accent)
+                }
+                .frame(height: Self.untrackedRowHeight)
+            }
+        }
+        if emails.count > Self.untrackedVisibleRows {
+            ScrollView(.vertical) { rows }
+                .frame(height: Self.untrackedRowHeight * CGFloat(Self.untrackedVisibleRows))
+        } else {
+            rows
         }
     }
 }

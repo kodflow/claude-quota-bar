@@ -300,6 +300,15 @@ struct FakeTransport: HTTPTransport {
     #expect(Slug.unique("Perso", taken: ["pro"]) == "perso")
 }
 
+@Test func detectedDirsAreComparedNormalized() {
+    let home = "/Users/alice"
+    let candidates = ["/Users/alice/.claude", "/Users/alice/.claude-pro", "/Users/alice/x/../.claude-perso"]
+    let untracked = ConfigDirDiscovery.untracked(candidates: candidates,
+                                                 trackedDirs: ["~/.claude/", "/Users/alice/.claude-perso"], home: home)
+    // Le chemin d'origine est rendu tel quel pour l'affichage.
+    #expect(untracked == ["/Users/alice/.claude-pro"])
+}
+
 @Test func defaultAccountIsTheImportedClaudeDir() {
     let home = "/Users/alice"
     let managed = AccountConfig(name: "Perso", slug: "perso", dir: "/Users/alice/.claude-usage/perso", storage: .secureStorageDir)
