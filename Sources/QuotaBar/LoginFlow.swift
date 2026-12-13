@@ -200,8 +200,13 @@ final class LoginController: NSObject, ObservableObject, NSWindowDelegate {
             if isNew {
                 let lookup = await model.lookupOnePassword(emails: [trimmed])
                 guard self.owns(me) else { return }
-                if case .importToken(let secret) = OnePasswordRules.planForNewAccount(email: trimmed, lookup: lookup),
-                   model.addAccount(account, onePasswordToken: secret) {
+                var added = false
+                if case .importToken(let secret) = OnePasswordRules.planForNewAccount(email: trimmed, lookup: lookup) {
+                    added = await model.addAccount(account, onePasswordToken: secret)
+                }
+                // Annulé pendant l'écriture du jeton : plus rien ne touche la phase.
+                guard self.owns(me) else { return }
+                if added {
                     self.phase = .succeeded("Jeton 1Password importé pour \(trimmed) : 5 h et semaine, identité non vérifiée. "
                                             + "« Connecter » ajoute le détail par modèle.")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in

@@ -700,7 +700,7 @@ final class AccountsModel: ObservableObject {
                                                     previous: state.connection)
         }
         if ConnectionRule.usesFallback(state.connection, privateUsage: usage) {
-            await yearTokenFallback(account, email: email, state: &state)
+            await yearTokenFallback(account, email: email, state: &state, allowUI: allowUI)
         }
         return !commit(account, state, email: email)
     }
@@ -729,11 +729,23 @@ final class AccountsModel: ObservableObject {
     /// Filet d'un an : 5 h et semaine lus dans les en-têtes d'un `POST /v1/messages` minimal, au
     /// plus une fois toutes les 15 min par compte. L'instantané garde sa source (`yearToken`) :
     /// détail par modèle indisponible, ni alerte ni `status.json`.
-    private func yearTokenFallback(_ account: AccountConfig, email: String, state: inout AccountPollState) async {
+    /// `allowUI` : « Autoriser l'accès », seul cas où la lecture peut ouvrir l'invite système.
+    private func yearTokenFallback(_ account: AccountConfig, email: String, state: inout AccountPollState,
+                                   allowUI: Bool) async {
         guard await keychain.hasYearToken(email: email) else { return }
         let now = Date()
         guard fallbackThrottle.canProbe(account.id, now: now) else { return }
-        guard let token = await keychain.readYearToken(email: email) else { return }
+        let token: String
+        switch await keychain.readYearToken(email: email, allowUI: allowUI) {
+        case .found(let value):
+            token = value
+        case .absent:
+            return
+        case .unreadable:
+            // Jeton rangé mais illisible sans invite : « Autoriser l'accès », pas « aucun jeton ».
+            state.recordFailure(.keychainInteractionRequired, at: now)
+            return
+        }
         fallbackThrottle.record(account.id, at: now)
         switch await probeClient.fetch(token: token) {
         case .success(let snapshot):
@@ -967,15 +979,18 @@ final class AccountsModel: ObservableObject {
             yearTokenMessage = "Choisissez un compte qui a un e-mail."
             return
         }
-        do {
-            try YearTokenStore.store(pasted, email: email)
-            yearTokenMessage = "Jeton d'un an rangé pour \(email)."
-            markYearToken(email: email, origin: .pasted)
-            unauthorizedImports.reset(id)
-            fallbackThrottle.reset(id)
-            pollNow(id)
-        } catch {
-            yearTokenMessage = "Rangement impossible : \(error.localizedDescription)"
+        Task { [weak self] in
+            do {
+                try await YearTokenStore.store(pasted, email: email, gesture: true)
+                guard let self else { return }
+                self.yearTokenMessage = "Jeton d'un an rangé pour \(email)."
+                self.markYearToken(email: email, origin: .pasted)
+                self.unauthorizedImports.reset(id)
+                self.fallbackThrottle.reset(id)
+                self.pollNow(id)
+            } catch {
+                self?.yearTokenMessage = "Rangement impossible : \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1030,11 +1045,12 @@ final class AccountsModel: ObservableObject {
             guard let email = accounts.first(where: { $0.id == id })?.email, let entry = lookup.entry(for: email) else { continue }
             switch entry {
             case .found(let secret):
-                let current = await keychain.readYearToken(email: email)
-                guard OnePasswordRules.shouldReplace(current: current, with: secret, trigger: trigger),
+                let current = await keychain.readYearToken(email: email, allowUI: false)
+                // Jeton rangé illisible : un passage automatique n'écrit rien (aucune invite).
+                guard OnePasswordRules.shouldStore(current: current, with: secret, trigger: trigger),
                       stillTracked(id, email: email) else { continue }
                 do {
-                    try YearTokenStore.store(secret.value, email: email)
+                    try await YearTokenStore.store(secret.value, email: email, gesture: trigger.isExplicitGesture)
                 } catch {
                     continue
                 }
@@ -1157,7 +1173,7 @@ final class AccountsModel: ObservableObject {
                 self.serviceAccountMessage = "Échec : " + Self.unavailableText(reason) + " Rien n'a été remplacé."
             case .success(let scan):
                 do {
-                    try YearTokenStore.storeServiceAccount(token)
+                    try await YearTokenStore.storeServiceAccount(token)
                 } catch {
                     self.serviceAccountMessage = "Jeton valable, mais rangement impossible : \(error.localizedDescription)"
                     return
@@ -1179,10 +1195,12 @@ final class AccountsModel: ObservableObject {
     func addDiscoveredAccount(_ email: String) {
         let key = EmailIdentity.normalize(email)
         guard let secret = discoveredTokens[key], EmailIdentity.isPlausible(email) else { return }
-        if addAccount(newAccount(email: email), onePasswordToken: secret) {
-            discoveredTokens[key] = nil
-            serviceAccountReport?.untracked.removeAll { $0 == key }
-            serviceAccountReport?.matched.append(email)
+        let account = newAccount(email: email)
+        Task { [weak self] in
+            guard let self, await self.addAccount(account, onePasswordToken: secret) else { return }
+            self.discoveredTokens[key] = nil
+            self.serviceAccountReport?.untracked.removeAll { $0 == key }
+            self.serviceAccountReport?.matched.append(email)
         }
     }
 
@@ -1190,14 +1208,26 @@ final class AccountsModel: ObservableObject {
     /// enregistré et lu tout de suite (5 h et semaine). La connexion privée reste à créer pour le
     /// détail par modèle et l'identité vérifiée. Faux si le compte est déjà suivi ou si le
     /// rangement échoue : le login privé prend alors le relais.
-    func addAccount(_ account: AccountConfig, onePasswordToken secret: YearTokenSecret) -> Bool {
+    func addAccount(_ account: AccountConfig, onePasswordToken secret: YearTokenSecret) async -> Bool {
         guard !isDemo, let email = account.email,
               !accounts.contains(where: { $0.id == account.id || EmailIdentity.same($0.email, email) }) else { return false }
         do {
-            try YearTokenStore.store(secret.value, email: email)
+            try await YearTokenStore.store(secret.value, email: email, gesture: true)
         } catch {
             return false
         }
+        // Pendant l'écriture, hors du fil principal : l'ajout a pu être annulé, ou le compte (ou
+        // son slug) pris par un autre ajout.
+        guard !Task.isCancelled,
+              !accounts.contains(where: { $0.id == account.id || EmailIdentity.same($0.email, email) }) else { return false }
+        var account = account
+        if account.dir == managedDir(slug: account.slug),
+           accounts.contains(where: { $0.slug == account.slug || $0.dir == account.dir }) {
+            let fresh = newAccount(email: email)
+            account.slug = fresh.slug
+            account.dir = fresh.dir
+        }
+        guard !accounts.contains(where: { $0.slug == account.slug || $0.dir == account.dir }) else { return false }
         markYearToken(email: email, origin: .vault)
         accounts.append(account)
         var state = AccountPollState()

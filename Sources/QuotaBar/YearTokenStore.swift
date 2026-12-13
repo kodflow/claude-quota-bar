@@ -28,57 +28,99 @@ enum YearTokenStore {
         }
     }
 
-    /// Range ou remplace le jeton. Geste explicite : l'invite système peut s'ouvrir.
-    static func store(_ pasted: String, email: String) throws {
+    /// Range ou remplace le jeton. `gesture` : geste explicite, seul cas où l'invite système peut
+    /// s'ouvrir ; un passage automatique (lancement, resynchronisation, 401) écrit en silence ou
+    /// échoue.
+    static func store(_ pasted: String, email: String, gesture: Bool) async throws {
         guard let token = YearToken.sanitize(pasted) else { throw StoreError.emptyToken }
         guard EmailIdentity.isPlausible(email) else { throw StoreError.invalidEmail }
-        try replace(Data(token.utf8), service: YearToken.keychainService, account: email)
+        let value = Data(token.utf8)
+        try await serialized { try replace(value, service: YearToken.keychainService, account: email, gesture: gesture) }
     }
 
     /// Range ou remplace le jeton du compte de service 1Password
     /// (`io.github.kodflow.claude-quota-bar.op-service-account`, compte `QuotaBar`), même ACL.
-    static func storeServiceAccount(_ token: ServiceAccountToken) throws {
-        try replace(Data(token.value.utf8), service: OnePassword.serviceAccountKeychainService,
-                    account: OnePassword.serviceAccountKeychainAccount)
+    /// Toujours sur geste explicite (jeton collé puis vérifié).
+    static func storeServiceAccount(_ token: ServiceAccountToken) async throws {
+        let value = Data(token.value.utf8)
+        try await serialized {
+            try replace(value, service: OnePassword.serviceAccountKeychainService,
+                        account: OnePassword.serviceAccountKeychainAccount, gesture: true)
+        }
+    }
+
+    /// File série hors du fil principal : `security` peut prendre jusqu'à 5 s, et un remplacement
+    /// (lecture, suppression, ajout, restauration) ne doit jamais s'entrelacer avec un autre.
+    private static let queue = DispatchQueue(label: "quotabar.keychain.store")
+
+    private static func serialized(_ body: @escaping @Sendable () throws -> Void) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    try body()
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     /// Supprime puis ajoute l'élément de l'app ; si l'ajout échoue, l'ancienne valeur est remise.
-    private static func replace(_ value: Data, service: String, account: String) throws {
+    /// Tous les appels framework passent par `KeychainAccess`, gardés hors geste.
+    private static func replace(_ value: Data, service: String, account: String, gesture: Bool) throws {
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
         // L'ancien jeton est gardé en mémoire : si l'ajout échoue, il est remis, et le filet qui
-        // marchait reste en place.
-        let previous = currentValue(base)
-        let deleted = SecItemDelete(base as CFDictionary)
+        // marchait reste en place. Illisible : rien n'est supprimé.
+        let previous = try currentValue(base, service: service, account: account, gesture: gesture)
+        let deleted = KeychainAccess.delete(base, service: service, gesture: gesture)
         guard deleted == errSecSuccess || deleted == errSecItemNotFound else { throw StoreError.keychain(deleted) }
 
-        let status = add(value, base: base)
+        let status = add(value, base: base, gesture: gesture)
         guard status == errSecSuccess else {
-            if let previous { _ = add(previous, base: base) }
+            if let previous { _ = add(previous, base: base, gesture: gesture) }
             throw StoreError.keychain(status)
         }
     }
 
-    private static func add(_ value: Data, base: [String: Any]) -> OSStatus {
+    private static func add(_ value: Data, base: [String: Any], gesture: Bool) -> OSStatus {
         var attributes = base
         attributes[kSecValueData as String] = value
         let service = (base[kSecAttrService as String] as? String) ?? YearToken.keychainService
         attributes[kSecAttrLabel as String] = service
         if let access = makeAccess(label: service) { attributes[kSecAttrAccess as String] = access }
-        return SecItemAdd(attributes as CFDictionary, nil)
+        return KeychainAccess.add(attributes, service: service, gesture: gesture)
     }
 
-    /// Valeur actuelle de l'élément de l'app, nil s'il n'existe pas. Jamais journalisée.
-    private static func currentValue(_ base: [String: Any]) -> Data? {
-        var query = base
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
-        return result as? Data
+    /// Valeur actuelle de l'élément de l'app, nil s'il n'existe pas. Lue par `security` (dans
+    /// l'ACL, sans invite) ; Security.framework seulement sur geste explicite. Jamais journalisée.
+    private static func currentValue(_ base: [String: Any], service: String, account: String,
+                                     gesture: Bool) throws -> Data? {
+        let failure: KeychainFailure
+        switch SecurityTool.read(service: service, account: account, gesture: gesture) {
+        case .success(let data): return data
+        case .failure(let value): failure = value
+        }
+        switch KeychainPolicy.afterToolFailure(failure.status, gesture: gesture) {
+        case .notFound:
+            return nil
+        case .requireGesture:
+            throw StoreError.keychain(errSecInteractionNotAllowed)
+        case .frameworkWithPrompt:
+            var query = base
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            query[kSecReturnData as String] = true
+            let (status, result) = KeychainAccess.copyMatching(query, service: service, operation: .data, gesture: true)
+            switch status {
+            case errSecSuccess: return result as? Data
+            case errSecItemNotFound: return nil
+            default: throw StoreError.keychain(status)
+            }
+        }
     }
 
     /// ACL : l'app elle-même et `/usr/bin/security`.
@@ -87,7 +129,7 @@ enum YearTokenStore {
         var me: SecTrustedApplication?
         if SecTrustedApplicationCreateFromPath(nil, &me) == errSecSuccess, let me { trusted.append(me) }
         var tool: SecTrustedApplication?
-        if SecTrustedApplicationCreateFromPath(KeychainReader.securityTool, &tool) == errSecSuccess, let tool {
+        if SecTrustedApplicationCreateFromPath(SecurityTool.path, &tool) == errSecSuccess, let tool {
             trusted.append(tool)
         }
         var access: SecAccess?
