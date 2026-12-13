@@ -73,11 +73,12 @@ actor KeychainReader {
         }
     }
 
-    /// Jeton d'un an du compte (élément de l'app, compte = e-mail). `.unreadable` si `security`
-    /// a échoué : jamais confondu avec l'absence. Jamais d'invite. La valeur n'est jamais
-    /// journalisée.
-    func readYearToken(email: String) -> KeychainRead<String> {
-        switch readData(service: YearToken.keychainService, account: email, gesture: false) {
+    /// Jeton d'un an du compte (élément de l'app, compte = e-mail). `.unreadable` si la lecture a
+    /// échoué : jamais confondu avec l'absence. `allowUI` : geste explicite (« Autoriser
+    /// l'accès »), seul cas où le repli framework peut ouvrir l'invite ; sinon jamais d'invite.
+    /// La valeur n'est jamais journalisée.
+    func readYearToken(email: String, allowUI: Bool) -> KeychainRead<String> {
+        switch readData(service: YearToken.keychainService, account: email, gesture: allowUI) {
         case .found(let data):
             // Lu, mais sans forme de jeton : comme absent, un import peut le remplacer.
             guard let token = String(data: data, encoding: .utf8).flatMap(YearToken.sanitize) else { return .absent }

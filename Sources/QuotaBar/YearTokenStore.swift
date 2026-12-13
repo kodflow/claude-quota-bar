@@ -31,18 +31,39 @@ enum YearTokenStore {
     /// Range ou remplace le jeton. `gesture` : geste explicite, seul cas où l'invite système peut
     /// s'ouvrir ; un passage automatique (lancement, resynchronisation, 401) écrit en silence ou
     /// échoue.
-    static func store(_ pasted: String, email: String, gesture: Bool) throws {
+    static func store(_ pasted: String, email: String, gesture: Bool) async throws {
         guard let token = YearToken.sanitize(pasted) else { throw StoreError.emptyToken }
         guard EmailIdentity.isPlausible(email) else { throw StoreError.invalidEmail }
-        try replace(Data(token.utf8), service: YearToken.keychainService, account: email, gesture: gesture)
+        let value = Data(token.utf8)
+        try await serialized { try replace(value, service: YearToken.keychainService, account: email, gesture: gesture) }
     }
 
     /// Range ou remplace le jeton du compte de service 1Password
     /// (`io.github.kodflow.claude-quota-bar.op-service-account`, compte `QuotaBar`), même ACL.
     /// Toujours sur geste explicite (jeton collé puis vérifié).
-    static func storeServiceAccount(_ token: ServiceAccountToken) throws {
-        try replace(Data(token.value.utf8), service: OnePassword.serviceAccountKeychainService,
-                    account: OnePassword.serviceAccountKeychainAccount, gesture: true)
+    static func storeServiceAccount(_ token: ServiceAccountToken) async throws {
+        let value = Data(token.value.utf8)
+        try await serialized {
+            try replace(value, service: OnePassword.serviceAccountKeychainService,
+                        account: OnePassword.serviceAccountKeychainAccount, gesture: true)
+        }
+    }
+
+    /// File série hors du fil principal : `security` peut prendre jusqu'à 5 s, et un remplacement
+    /// (lecture, suppression, ajout, restauration) ne doit jamais s'entrelacer avec un autre.
+    private static let queue = DispatchQueue(label: "quotabar.keychain.store")
+
+    private static func serialized(_ body: @escaping @Sendable () throws -> Void) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    try body()
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     /// Supprime puis ajoute l'élément de l'app ; si l'ajout échoue, l'ancienne valeur est remise.
