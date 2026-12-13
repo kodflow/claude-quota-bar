@@ -733,7 +733,7 @@ final class AccountsModel: ObservableObject {
         guard await keychain.hasYearToken(email: email) else { return }
         let now = Date()
         guard fallbackThrottle.canProbe(account.id, now: now) else { return }
-        guard let token = await keychain.readYearToken(email: email) else { return }
+        guard let token = await keychain.readYearToken(email: email).value else { return }
         fallbackThrottle.record(account.id, at: now)
         switch await probeClient.fetch(token: token) {
         case .success(let snapshot):
@@ -968,7 +968,7 @@ final class AccountsModel: ObservableObject {
             return
         }
         do {
-            try YearTokenStore.store(pasted, email: email)
+            try YearTokenStore.store(pasted, email: email, gesture: true)
             yearTokenMessage = "Jeton d'un an rangé pour \(email)."
             markYearToken(email: email, origin: .pasted)
             unauthorizedImports.reset(id)
@@ -1031,10 +1031,11 @@ final class AccountsModel: ObservableObject {
             switch entry {
             case .found(let secret):
                 let current = await keychain.readYearToken(email: email)
-                guard OnePasswordRules.shouldReplace(current: current, with: secret, trigger: trigger),
+                // Jeton rangé illisible : un passage automatique n'écrit rien (aucune invite).
+                guard OnePasswordRules.shouldStore(current: current, with: secret, trigger: trigger),
                       stillTracked(id, email: email) else { continue }
                 do {
-                    try YearTokenStore.store(secret.value, email: email)
+                    try YearTokenStore.store(secret.value, email: email, gesture: trigger.isExplicitGesture)
                 } catch {
                     continue
                 }
@@ -1194,7 +1195,7 @@ final class AccountsModel: ObservableObject {
         guard !isDemo, let email = account.email,
               !accounts.contains(where: { $0.id == account.id || EmailIdentity.same($0.email, email) }) else { return false }
         do {
-            try YearTokenStore.store(secret.value, email: email)
+            try YearTokenStore.store(secret.value, email: email, gesture: true)
         } catch {
             return false
         }

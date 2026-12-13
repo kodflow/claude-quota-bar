@@ -18,6 +18,11 @@ déconnecte plus jamais une session.
   emplacement de session de Claude Code (seul « Réparer », sur clic, y lance `claude auth login`)
   et n'appelle jamais l'endpoint de jetons OAuth. Les comptes sont
   rangés dans `~/Library/Application Support/QuotaBar/`.
+- **Invites du trousseau** : aucune hors geste explicite. Toute lecture passe d'abord par
+  `/usr/bin/security` ; s'il échoue hors geste, Security.framework n'est pas appelé et le compte
+  affiche « Autoriser l'accès ». Chaque échec de `security` et chaque accès framework ajoutent
+  une ligne sans secret à `~/Library/Logs/QuotaBar/keychain.log` (horodatage, service, voie
+  `tool` ou `framework`, code de sortie ou OSStatus, geste), 256 Ko au plus puis `keychain.log.1`.
 - **Avertissement** : l'app interroge un endpoint non documenté, qui peut changer
   sans préavis.
 
@@ -271,7 +276,8 @@ de lecture des quotas, seulement
   lecture réussie ou au prochain jeton rangé ;
 - à la validation d'un jeton de compte de service.
 
-Un passage automatique ne réécrit jamais un jeton identique dans le trousseau. Chaque appel a 60 s,
+Un passage automatique ne réécrit jamais un jeton identique dans le trousseau, ni un jeton rangé
+qu'il n'a pas pu lire, et n'ouvre jamais d'invite. Chaque appel a 60 s,
 puis `op` reçoit SIGTERM. `op` absent ou en échec : aucun message bloquant.
 
 ### Identité
