@@ -1,0 +1,6 @@
+{
+  "version": 2,
+  "quick": ".github/workflows/quick.yml",
+  "full": ".github/workflows/ci.yml",
+  "promotion_checks": ["ci-main"]
+}
