@@ -1,39 +1,49 @@
-name: CI
+# Promotions: a `promote/` branch the kodflow-ci App opens to main. `promotion`,
+# the first job, fails for any other pull request, and the rest waits for it:
+# https://github.com/kodflow/post-commit/blob/main/flow/README.md
+#
+# main's tree is the one tested here, so nothing runs again on the push.
+name: ci
 
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+    types: [opened, reopened]
+  # By hand, on any branch: the whole set before a promotion.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  linux:
-    name: "[linux] swift build + test (QuotaCore)"
-    runs-on: ubuntu-latest
-    container: swift:6.0
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - name: swift build && swift test
-        run: swift build && swift test
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
-  macos:
-    name: "[macos] swift build + test + make app"
-    runs-on: macos-latest
-    timeout-minutes: 30
+jobs:
+  promotion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - name: swift build
-        run: swift build
-      - name: swift test
-        run: swift test
-      # La signature de `make app` est ad hoc (`codesign --sign -`), sans Developer ID.
-      - name: make app
-        run: make app
+      - name: only a promotion
+        if: >-
+          github.event_name == 'pull_request'
+          && !(startsWith(github.head_ref, 'promote/')
+          && github.event.pull_request.head.repo.full_name == github.repository)
+        run: |
+          echo "::error::this pull request is not a promotion: it goes to develop"
+          exit 1
+
+  checks:
+    needs: [promotion]
+    uses: ./.github/workflows/checks.yml
+
+  ci-main:
+    if: always()
+    needs: [promotion, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS"

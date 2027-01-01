@@ -39,7 +39,9 @@ make app              # assemble QuotaBar.app (macOS)
 ```
 
 La CI exécute `swift build && swift test` dans `swift:6.0` sur Linux, puis
-`swift build`, `swift test` et `make app` sur macOS (runners GitHub).
+`swift build`, `swift test` et `make app` sur macOS (runners GitHub). Une pull request va sur
+`develop` : ces contrôles partent quand elle est marquée prête. `main` n'avance que par une
+promotion, qui les rejoue ([kodflow/post-commit](https://github.com/kodflow/post-commit/blob/main/flow/README.md)).
 
 ## 1Password
 
